@@ -1,11 +1,14 @@
-// 집톡 MCP 서버 (MCP Streamable HTTP, 상태 없음). 도구 네 개를 낸다: 카카오맵 길찾기, 톡캘린더 일정 등록, LH 공고 상태 조회, LH 공고 목록 조회.
-// 앞의 두 도구는 카카오 PlayMCP 게이트웨이(playmcp.kakao.com)의 도구를 대신 부른다. PlayMCP 액세스 토큰이 12시간마다
-// 만료되므로 이 서버가 토큰을 갱신해 가며 부른다. 뒤의 두 도구는 공공데이터포털의 LH 분양임대공고문 조회 API(apis.data.go.kr)를
-// 고정된 조건으로 부른다. 사용자가 적은 값 가운데 밖으로 나가는 것은 장소 이름 두 개뿐이고 PlayMCP로만 간다.
+// 집톡 MCP 서버 (MCP Streamable HTTP, 상태 없음). 도구 다섯 개를 낸다: 카카오맵 길찾기, 톡캘린더 일정 등록, LH 공고 상태 조회,
+// 공고 목록 조회, 통근 기준 주택군 추천.
+// 길찾기, 일정 등록, 주택군 추천은 카카오 PlayMCP 게이트웨이(playmcp.kakao.com)의 도구를 대신 부른다. PlayMCP 액세스 토큰이 12시간마다
+// 만료되므로 이 서버가 토큰을 갱신해 가며 부른다. 공고 상태와 목록은 공공데이터포털의 LH 분양임대공고문 조회 API(apis.data.go.kr)와
+// SH 청년안심주택 공급계획(api.odcloud.kr)을 고정된 조건으로 부른다. 사용자가 적은 값 가운데 밖으로 나가는 것은 장소 이름 두 개뿐이고 PlayMCP로만 간다.
 // 토큰 저장소(Upstash Redis)에는 토큰과 잠금만 둔다. 사용자 입력을 저장하거나 기록하지 않는다.
 // 밖의 서버가 실패해도 오류 대신 "조회 실패", "등록 실패" 문장을 돌려주어 Builder 흐름이 멈추지 않게 한다.
 // 환경 변수: KV_REST_API_URL, KV_REST_API_TOKEN (Upstash Redis REST), DATA_GO_KR_KEY (공공데이터포털 인증키).
 // MCP_API_KEY를 두면 x-api-key 헤더를 검사한다.
+import { HOUSING, SH_SITES } from './housing.js';
+
 const UPSTREAM = 'https://playmcp.kakao.com/mcp';
 const TOKEN_URL = 'https://playauth.kakao.com/playmcp/oauth2/token';
 const CLIENT_ID = 'HElMUWdVoroTsrXxezeTSemg8gXzzCKWARb5MJux8gY'; // PlayMCP 연결 가이드에 공개된 값
@@ -19,6 +22,13 @@ const NOTICE = { id: 'LH-SEOUL-2026-4', panId: '2015122300021160', name: '26년 
 const LH_API = 'https://apis.data.go.kr/B552555/lhLeaseNoticeInfo1/lhLeaseNoticeInfo1';
 const LH_SITE = 'LH청약플러스(https://apply.lh.or.kr)';
 const LH_SOURCE = 'LH 분양임대공고문 조회 API';
+// SH 청년안심주택 공급계획은 한 해에 한 번 올라오는 파일이다. 2026. 9. 1. 기준 파일의 주소를 고정해 쓴다.
+// ponytail: 다음 해 파일이 올라오면 SH_API의 uddi와 SH_YEAR를 바꾼다.
+const SH_API = 'https://api.odcloud.kr/api/15120390/v1/uddi:1149e344-5ffe-4da8-ba23-8556bab0d652';
+const SH_YEAR = 2026;
+const SH_SOURCE = '서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털';
+const SH_SITE = '청년안심주택 누리집(https://soco.seoul.go.kr/youth/main/main.do)';
+const LIST_SOURCE = '공급주택목록(2026. 12. 3. 공고 첨부)';
 const text = (description) => ({ type: 'string', description });
 const TOOLS = [
   {
@@ -38,8 +48,13 @@ const TOOLS = [
   },
   {
     name: 'LH-ListOpenNotices',
-    description: `공공데이터포털의 ${LH_SOURCE}를 불러 지금 공고 중이거나 접수 중인 LH 청년 관련 공고를 다섯 건까지 공고명, 지역, 상태, 마감일, 링크로 돌려준다. 조회 조건은 고정이다.`,
+    description: `공공데이터포털의 ${LH_SOURCE}를 불러 지금 공고 중이거나 접수 중인 LH 청년 관련 공고를 다섯 건까지 공고명, 지역, 상태, 마감일, 링크로 돌려주고, SH 청년안심주택 공급계획에서 올해 남은 공급 예정 단지를 덧붙인다. 조회 조건은 고정이다.`,
     inputSchema: { type: 'object', properties: { request: text('이 도구를 부르는 흐름의 글. 조회 조건으로 쓰지 않고 밖으로 보내지 않는다') }, required: ['request'] },
+  },
+  {
+    name: 'LH-RecommendHousingByCommute',
+    description: `LH 서울 26년 4차 청년 매입임대 ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 가까운 곳의 대중교통 시간을 PlayMCP 카카오맵으로 조회해, 빠른 순으로 세 곳을 공급 호수, 전용면적, 월임대료, 경로 링크와 함께 돌려준다. SH 청년안심주택 공급 예정 단지 가운데 가장 가까운 곳의 시간도 덧붙인다.`,
+    inputSchema: { type: 'object', properties: { destination: text('통근하거나 통학할 곳의 장소 이름') }, required: ['destination'] },
   },
 ];
 
@@ -91,33 +106,57 @@ export async function accessToken() {
   throw new Error('token unavailable');
 }
 
-// PlayMCP 게이트웨이에 세션을 열고 도구를 한 번 부른다. 결과 글을 돌려준다.
-// ponytail: 호출마다 세션을 새로 연다(요청 3번). 호출이 잦아지면 세션을 저장소에 두고 재사용한다.
-async function playmcp(name, args) {
+// PlayMCP 게이트웨이에 세션을 열고, 그 세션으로 도구를 부르는 함수를 돌려준다. 그 함수는 결과 글을 돌려준다.
+// 게이트웨이는 요청을 한꺼번에 15번, 그 뒤로는 1초에 3번까지만 받는다(응답의 x-ratelimit 헤더). 그래서 연 세션을 5분 동안
+// 다시 쓰고, 429가 오면 잠깐 기다렸다가 다시 보낸다.
+// ponytail: 세션은 인스턴스 메모리에만 둔다. 인스턴스가 여럿이면 저마다 세션을 연다.
+let live = null;
+async function session() {
   const token = await accessToken();
   const post = async (body, extra) => {
-    const res = await fetch(UPSTREAM, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...extra },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) throw new Error(`playmcp ${res.status}`);
-    return res;
+    for (let i = 0; ; i++) {
+      const res = await fetch(UPSTREAM, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...extra },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.status === 429 && i < 4) { await new Promise((r) => setTimeout(r, 400 * (i + 1))); continue; }
+      if (!res.ok) throw Object.assign(new Error(`playmcp ${res.status}`), { status: res.status });
+      return res;
+    }
   };
-  const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'ziptalk-relay', version: '1.0.0' } } });
-  const session = { 'mcp-session-id': init.headers.get('mcp-session-id'), 'mcp-protocol-version': PROTOCOL };
-  await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, session);
-  const res = await post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }, session);
-  const raw = (await res.text()).trim();
-  const data = JSON.parse(raw.startsWith('{') ? raw : raw.split('\n').filter((l) => l.startsWith('data:')).pop().slice(5)); // JSON 또는 SSE
-  if (!data.result) throw new Error('playmcp error');
-  return data.result.content.map((c) => c.text ?? '').join('\n');
+  const open = async () => {
+    const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'ziptalk-relay', version: '1.0.0' } } });
+    const headers = { 'mcp-session-id': init.headers.get('mcp-session-id'), 'mcp-protocol-version': PROTOCOL };
+    await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, headers);
+    live = { token, headers, at: Date.now() };
+  };
+  if (!live || live.token !== token || Date.now() - live.at > 5 * 60000) await open();
+  return async (name, args) => {
+    const send = () => post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }, live.headers);
+    let res;
+    // 게이트웨이가 세션을 잊었으면(4xx) 한 번 다시 연다.
+    try { res = await send(); } catch (e) { if (!(e.status >= 400 && e.status < 500) || e.status === 429) throw e; await open(); res = await send(); }
+    const raw = (await res.text()).trim();
+    const data = JSON.parse(raw.startsWith('{') ? raw : raw.split('\n').filter((l) => l.startsWith('data:')).pop().slice(5)); // JSON 또는 SSE
+    if (!data.result) throw new Error('playmcp error');
+    return data.result.content.map((c) => c.text ?? '').join('\n');
+  };
 }
+const playmcp = async (name, args) => (await session())(name, args);
 
 const blank = (s) => typeof s !== 'string' || !s.trim() || /^(미입력|모름|없음)$/.test(s.trim());
 // 링크는 같은 주소를 짧게 적는다: 한글 이름의 % 인코딩을 풀고 좌표를 소수 6자리로 줄인다.
 const shorten = (url) => { try { return decodeURI(url).replace(/(\d+\.\d{6})\d+/g, '$1'); } catch { return url; } };
+
+// 길찾기 결과 글에서 장소 이름, 거리, 시간, 링크, 출발·도착 좌표를 읽는다.
+function parseRoute(text) {
+  const pick = (label) => text.match(new RegExp(`${label}: *(.+)`))?.[1].trim();
+  const point = (k) => { const m = text.match(new RegExp(`[?&]${k}=([\\d.]+),([\\d.]+)`)); return m ? { lat: +m[1], lng: +m[2] } : null; };
+  const [from, to, distance, time] = ['출발지', '도착지', '총 거리', '소요시간'].map(pick);
+  return { from, to, distance, time, link: text.match(/https:\/\/[^\s)]+/)?.[0], sp: point('sp'), ep: point('ep') };
+}
 
 // 지시문이 7번 구획에 그대로 옮겨 적을 문장을 만든다. 어떤 경우에도 오류를 내지 않는다.
 export async function commute(origin, destination) {
@@ -125,15 +164,13 @@ export async function commute(origin, destination) {
   const [a, b] = [origin, destination].map((s) => s.trim().slice(0, 40));
   let text;
   try { text = await playmcp(TOOLS[0].name, { origin: a, destination: b }); } catch { return '통근 조회 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.'; }
-  const pick = (label) => text.match(new RegExp(`${label}: *(.+)`))?.[1].trim();
-  const [from, to, distance, time] = ['출발지', '도착지', '총 거리', '소요시간'].map(pick);
+  const { from, to, distance, time, link } = parseRoute(text);
   if (!from || !to || !time) {
     const missing = /^origin location not found/i.test(text) ? a : /^destination location not found/i.test(text) ? b : null;
     return missing
       ? `통근 조회 실패: 카카오맵에서 '${missing}'의 위치를 찾지 못했습니다. 역이나 학교 이름으로 다시 적어 주세요.`
       : `통근 조회 실패: 카카오맵에서 '${a}'에서 '${b}'까지 가는 대중교통 경로를 찾지 못했습니다.`;
   }
-  const link = text.match(/https:\/\/[^\s)]+/)?.[0];
   return `${from} → ${to}: 대중교통 ${time}${distance ? `, ${distance}` : ''} (카카오맵 조회, 조회 시각에 따라 달라짐)${link ? `\n경로 보기: ${shorten(link)}` : ''}`;
 }
 
@@ -172,6 +209,13 @@ const stamp = (ms) => new Date(ms + KST).toISOString().slice(0, 16).replace('T',
 const ymd = (ms) => new Date(ms + KST).toISOString().slice(0, 10).replaceAll('-', '');
 const day = (s) => { const m = String(s ?? '').match(/(\d{4})\D?(\d{2})\D?(\d{2})/); return m ? `${m[1]}. ${+m[2]}. ${+m[3]}.` : '미상'; };
 
+// 포털은 인코딩한 키와 인코딩하지 않은 키를 함께 준다. 어느 쪽을 넣어도 한 번만 인코딩해 보낸다.
+const dataKey = () => {
+  const key = process.env.DATA_GO_KR_KEY?.trim();
+  if (!key) throw new Error('no key');
+  return key.includes('%') ? key : encodeURIComponent(key);
+};
+
 // 공고명에 "청년"이 든 LH 공고 가운데 최근 120일 안에 게시된 것을 받아 온다. 조회 조건은 고정이고 사용자 입력은 들어가지 않는다.
 // ponytail: 받은 결과를 메모리에 5분 두고, 조회가 실패하면 30분 안의 지난 결과를 쓴다(인스턴스 하나 기준, 100건까지).
 let lhCache = null;
@@ -179,11 +223,8 @@ async function lhNotices(now) {
   const age = () => (lhCache ? Math.abs(now - lhCache.at) : Infinity);
   if (age() < 5 * 60000) return lhCache;
   try {
-    const key = process.env.DATA_GO_KR_KEY?.trim();
-    if (!key) throw new Error('no key');
     const query = new URLSearchParams({ PG_SZ: '100', PAGE: '1', PAN_NM: '청년', PAN_ST_DT: ymd(now - 120 * 86400000), PAN_ED_DT: ymd(now + 86400000) });
-    // 포털은 인코딩한 키와 인코딩하지 않은 키를 함께 준다. 어느 쪽을 넣어도 한 번만 인코딩해 보낸다.
-    const res = await fetch(`${LH_API}?serviceKey=${key.includes('%') ? key : encodeURIComponent(key)}&${query}`, { signal: AbortSignal.timeout(6000) });
+    const res = await fetch(`${LH_API}?serviceKey=${dataKey()}&${query}`, { signal: AbortSignal.timeout(6000) });
     if (!res.ok) throw new Error(`lh ${res.status}`);
     const rows = [];
     let code;
@@ -233,6 +274,111 @@ export async function openNotices(now = Date.now()) {
   return [`지금 공고 중인 LH 청년 관련 공고 ${open.length}건 ${source}`, ...lines].join('\n');
 }
 
+// SH 청년안심주택 공급계획(단지명, 소재지, 공급 호수, 공급 예정 월)을 받아 온다. 조회 조건은 고정이다.
+// ponytail: 한 해 계획이라 메모리에 한 시간 두고, 조회가 실패하면 지난 결과를 그대로 쓴다(인스턴스 하나 기준).
+let shCache = null;
+async function shPlan(now) {
+  if (shCache && Math.abs(now - shCache.at) < 3600000) return shCache;
+  try {
+    const res = await fetch(`${SH_API}?page=1&perPage=100&returnType=JSON&serviceKey=${dataKey()}`, { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) throw new Error(`sh ${res.status}`);
+    const rows = (await res.json()).data
+      .map((r) => ({ site: r['단지명'], units: r['공급호수'], month: r['공급(예정)월'] }))
+      .filter((r) => typeof r.site === 'string' && Number.isInteger(r.month));
+    shCache = { at: now, rows };
+  } catch (e) {
+    if (!shCache) throw e;
+  }
+  return shCache;
+}
+// 올해 계획에서 이번 달과 그 뒤에 공급이 잡힌 단지만 남긴다.
+const shUpcoming = (got, now) => {
+  const kst = new Date(now + KST);
+  return kst.getUTCFullYear() === SH_YEAR ? got.rows.filter((r) => r.month >= kst.getUTCMonth() + 1).sort((a, b) => a.month - b.month) : [];
+};
+
+// 공고 목록 뒤에 붙일 SH 공급 예정 단지를 만든다. 어떤 경우에도 오류를 내지 않는다.
+async function shLines(now) {
+  let got;
+  try { got = await shPlan(now); } catch { return 'SH 청년안심주택 공급계획은 지금 조회하지 못했습니다.'; }
+  const rows = shUpcoming(got, now);
+  if (!rows.length) return '';
+  return [
+    `SH 청년안심주택 공급 예정 단지 ${rows.length}곳 (${SH_SOURCE}, ${stamp(got.at)} 조회)`,
+    ...rows.map((r) => `- ${r.month}월 | ${r.site} | ${r.units}호`),
+    `모집공고는 ${SH_SITE}에서 확인해 주세요. 집톡은 SH 공고를 점검하지 않습니다.`,
+  ].join('\n');
+}
+
+// LH 공고 목록과 SH 공급 예정 단지를 한 글로 묶는다.
+export async function notices(now = Date.now()) {
+  const [lh, sh] = await Promise.all([openNotices(now), shLines(now)]);
+  return sh ? `${lh}\n\n${sh}` : lh;
+}
+
+const km = (a, b) => { const r = Math.PI / 180; return 6371 * Math.hypot((b.lng - a.lng) * r * Math.cos(((a.lat + b.lat) / 2) * r), (b.lat - a.lat) * r); };
+const minutes = (s) => (+(s.match(/(\d+)\s*시간/)?.[1] ?? 0)) * 60 + +(s.match(/(\d+)\s*분/)?.[1] ?? 0);
+const span = ([lo, hi], f) => (f(lo) === f(hi) ? f(lo) : `${f(lo)}~${f(hi)}`);
+const man = (won) => (won / 10000).toFixed(1); // 만 원, 소수 한 자리
+const NEAR = 5; // 대중교통 시간을 조회할 주택군 수
+// 도착지 좌표를 얻으려고 처음 한 번 부를 때 쓰는 주택군. 가운데에 있는 곳일수록 뒤의 후보에 다시 들 가능성이 크다.
+const center = { lat: HOUSING.reduce((t, h) => t + h.lat, 0) / HOUSING.length, lng: HOUSING.reduce((t, h) => t + h.lng, 0) / HOUSING.length };
+const SEEDS = [...HOUSING].sort((a, b) => km(a, center) - km(b, center)).slice(0, 2);
+
+// 통근할 곳에서 대중교통으로 가까운 주택군 세 곳을 고른다. 판정 답 뒤에 그대로 붙는다. 어떤 경우에도 오류를 내지 않는다.
+// ponytail: 60곳을 다 조회하지 않고 직선거리로 가까운 5곳만 조회한다. 더 정확히 하려면 NEAR를 늘린다(호출이 그만큼 는다).
+export async function recommend(destination, now = Date.now()) {
+  if (blank(destination)) return `통근 기준 주택군 추천 안 함: 통근하거나 통학할 곳을 학교, 직장, 역 이름으로 적으면 이 공고의 주택군 ${HOUSING.length}곳 가운데 대중교통으로 가까운 세 곳을 골라 드립니다.`;
+  const dest = destination.trim().slice(0, 40);
+  const down = '통근 기준 주택군 추천 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.';
+  let call;
+  try { call = await session(); } catch { return down; }
+  // 출발지는 미리 확인해 둔 검색어로 넣는다. 카카오맵이 다른 곳으로 알아들으면(좌표가 300m 넘게 다르면) 그 결과는 쓰지 않는다.
+  const route = async (place, origin = place.q) => {
+    try {
+      const raw = await call(TOOLS[0].name, { origin, destination: dest });
+      const r = parseRoute(raw);
+      return { place, raw, ...r, min: r.time ? minutes(r.time) : 0, ok: Boolean(r.time && r.sp && km(r.sp, place) < 0.3) };
+    } catch { return { place, raw: '', ok: false }; }
+  };
+  let seed = await route(SEEDS[0]);
+  if (!seed.ep && !/^destination location not found/i.test(seed.raw)) seed = await route(SEEDS[1]);
+  if (!seed.ep) {
+    return /^destination location not found/i.test(seed.raw)
+      ? `통근 기준 주택군 추천 실패: 카카오맵에서 '${dest}'의 위치를 찾지 못했습니다. 역이나 학교 이름으로 다시 적어 주세요.`
+      : down;
+  }
+  const byDistance = (list) => [...list].sort((a, b) => km(a, seed.ep) - km(b, seed.ep));
+  const open = byDistance(HOUSING.filter((h) => !h.women)).slice(0, NEAR);
+  const women = byDistance(HOUSING.filter((h) => h.women))[0];
+  const picks = women && km(women, seed.ep) < km(open.at(-1), seed.ep) ? [...open, women] : open;
+  let sh = null;
+  try { sh = byDistance(shUpcoming(await shPlan(now), now).filter((r) => SH_SITES[r.site]).map((r) => ({ ...r, ...SH_SITES[r.site] })))[0] ?? null; } catch { /* SH 계획을 못 받으면 참고 줄만 뺀다 */ }
+  const [routes, shRoute] = await Promise.all([
+    Promise.all(picks.map((h) => (h === seed.place ? seed : route(h)))),
+    sh ? route(sh, sh.site) : null,
+  ]);
+  const ranked = routes.filter((r) => r.ok && r.min > 0).sort((a, b) => a.min - b.min);
+  if (!ranked.length) return `통근 기준 주택군 추천 실패: 카카오맵에서 '${dest}'까지 가는 대중교통 경로를 찾지 못했습니다.`;
+  const item = (r, label) => {
+    const h = r.place;
+    return [
+      `${label} ${h.name} | 대중교통 ${r.time}${r.distance ? `, ${r.distance}` : ''} | ${h.n}호 | 전용 ${span(h.area, String)}㎡ | 월임대료 1순위 ${span(h.r1, man)}만 원, 2·3순위 ${span(h.r2, man)}만 원`,
+      `   ${h.addr}${h.near ? ` (카카오맵에 건물이 없어 같은 길의 '${h.near}'에서 잰 시간)` : ''}${r.link ? ` | 경로 보기: ${shorten(r.link)}` : ''}`,
+    ];
+  };
+  const top = ranked.filter((r) => !r.place.women).slice(0, 3);
+  const forWomen = ranked.find((r) => r.place.women);
+  const lines = [
+    `통근 기준 주택군 추천: ${seed.to ?? dest}까지 대중교통이 빠른 순 (카카오맵, ${stamp(now)} 조회, 조회 시각에 따라 달라짐)`,
+    ...top.flatMap((r, i) => item(r, `${i + 1}.`)),
+    ...(forWomen ? item(forWomen, '여성만 신청할 수 있는 주택군:') : []),
+    `고른 방법: ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 직선거리가 가까운 ${picks.length}곳의 대중교통 시간을 조회했습니다. 주택군은 한 곳만 신청할 수 있습니다(공고문 1쪽). 임대보증금은 1순위 100만 원, 2·3순위 200만 원이고, 주택목록은 계약 시점에 바뀔 수 있습니다(공급주택목록).`,
+  ];
+  if (shRoute?.ok && shRoute.min > 0) lines.push(`참고: SH 청년안심주택 공급 예정 단지 가운데 위치를 확인한 ${Object.keys(SH_SITES).length}곳에서 가장 가까운 곳은 ${sh.site}(${sh.month}월 예정, ${sh.units}호)이고 대중교통 ${shRoute.time}입니다. (${SH_SOURCE})`);
+  return lines.join('\n');
+}
+
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 async function handle(request) {
@@ -246,7 +392,7 @@ async function handle(request) {
   const fail = (code, message) => json(200, { jsonrpc: '2.0', id: rpc.id, error: { code, message } });
   switch (rpc.method) {
     case 'initialize':
-      return ok({ protocolVersion: rpc.params?.protocolVersion ?? PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'ziptalk-tools', version: '1.1.0' } });
+      return ok({ protocolVersion: rpc.params?.protocolVersion ?? PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'ziptalk-tools', version: '1.2.0' } });
     case 'ping':
       return ok({});
     case 'tools/list':
@@ -255,7 +401,7 @@ async function handle(request) {
       const a = rpc.params?.arguments ?? {};
       const run = {
         [TOOLS[0].name]: () => commute(a.origin, a.destination), [TOOLS[1].name]: () => schedule(a.confirm),
-        [TOOLS[2].name]: () => noticeStatus(a.notice), [TOOLS[3].name]: () => openNotices(),
+        [TOOLS[2].name]: () => noticeStatus(a.notice), [TOOLS[3].name]: () => notices(), [TOOLS[4].name]: () => recommend(a.destination),
       }[rpc.params?.name];
       if (!run) return fail(-32602, `Unknown tool: ${rpc.params?.name}`);
       return ok({ content: [{ type: 'text', text: await run() }] });

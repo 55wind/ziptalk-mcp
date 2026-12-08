@@ -1,4 +1,4 @@
-// node test.mjs                    : 저장소, PlayMCP, LH 공고 조회 API를 흉내 내어 갱신, 잠금, 문장 만들기, 요청 처리를 점검한다
+// node test.mjs                    : 저장소, PlayMCP, LH 공고 조회 API, SH 공급계획 API를 흉내 내어 갱신, 잠금, 문장 만들기, 주택군 추천, 요청 처리를 점검한다
 // node test.mjs serve <token.json> : 로컬 서버(http://127.0.0.1:8788/mcp). 토큰 파일을 저장소로 써서 실제 PlayMCP를 부른다
 // node --env-file=.env.local test.mjs seed <token.json> : 토큰 파일의 토큰을 배포한 저장소에 넣는다(처음 한 번)
 import assert from 'node:assert/strict';
@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 
 process.env.MCP_API_KEY ??= 'local-test-key';
-const { store, accessToken, commute, schedule, noticeStatus, openNotices, POST, GET } = await import('./api/mcp.js');
+const { store, accessToken, commute, schedule, noticeStatus, openNotices, notices, recommend, POST, GET } = await import('./api/mcp.js');
+const { HOUSING } = await import('./api/housing.js');
 const [mode, file] = process.argv.slice(2);
 const fromFile = () => {
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -53,8 +54,13 @@ if (mode === 'seed') {
   };
   let refreshes = 0, upstream = [], toolText = '', upstreamStatus = 200, calendarText = '## 조회된 일정이 없습니다.', created = [];
   let lhCalls = [], lhStatus = 200, lhBody = '';
+  let shCalls = [], shStatus = 200, shBody = { data: [] }, throttle = 0;
   const reply = (body, headers = {}) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json', ...headers } });
   globalThis.fetch = async (url, init) => {
+    if (String(url).includes('api.odcloud.kr')) {
+      shCalls.push(String(url));
+      return shStatus === 200 ? reply(shBody) : new Response('down', { status: shStatus });
+    }
     if (String(url).includes('apis.data.go.kr')) {
       lhCalls.push(String(url));
       if (lhStatus !== 200) return new Response('down', { status: lhStatus });
@@ -67,11 +73,12 @@ if (mode === 'seed') {
       return reply({ access_token: `a${refreshes}`, refresh_token: `r${refreshes}`, expires_in: 43199 });
     }
     upstream.push(init);
+    if (throttle > 0) { throttle--; return new Response('', { status: 429 }); }
     if (upstreamStatus !== 200) return new Response('down', { status: upstreamStatus });
     const rpc = JSON.parse(init.body);
     if (rpc.method === 'initialize') return reply({ jsonrpc: '2.0', id: rpc.id, result: {} }, { 'mcp-session-id': 'sid' });
     if (rpc.id === undefined) return new Response(null, { status: 202 });
-    let out = toolText;
+    let out = typeof toolText === 'function' ? toolText(rpc.params.arguments) : toolText;
     if (rpc.params.name === 'KakaotalkCal-GetEvent') out = calendarText;
     if (rpc.params.name === 'KakaotalkCal-CreateEvent') { created.push(rpc.params.arguments); calendarText = `## 일정
 - ${rpc.params.arguments.title}`; out = '등록 완료'; }
@@ -98,6 +105,10 @@ if (mode === 'seed') {
   assert.equal(upstream[0].headers.authorization, 'Bearer a1');
   assert.equal(upstream[2].headers['mcp-session-id'], 'sid'); assert.equal(upstream[2].headers['mcp-protocol-version'], '2025-06-18');
   assert.deepEqual(JSON.parse(upstream[2].body).params, { name: 'KakaoMap-GetPublicTransitDirections', arguments: { origin: '길음역', destination: '고려대학교 서울캠퍼스' } });
+  // 연 세션은 다시 쓴다(요청 한 번). 게이트웨이가 429를 주면 기다렸다가 다시 보낸다
+  assert.match(await commute('길음역', '고려대학교 서울캠퍼스'), /^길음역 4호선 → /); assert.equal(upstream.length, 4);
+  throttle = 1;
+  assert.match(await commute('길음역', '고려대학교 서울캠퍼스'), /^길음역 4호선 → /); assert.equal(upstream.length, 6);
 
   // 문장: 못 찾았거나 PlayMCP가 죽어도 오류 대신 문장을 돌려준다
   toolText = 'Origin location not found.';
@@ -185,6 +196,62 @@ if (mode === 'seed') {
   assert.equal(many[0], '지금 공고 중인 LH 청년 관련 공고 7건 (LH 분양임대공고문 조회 API, 2026-12-09 04:35 조회)');
   assert.equal(many.length, 12); assert.equal(many[11], '나머지 2건은 LH청약플러스(https://apply.lh.or.kr)에서 볼 수 있습니다.');
 
+  // SH 공급계획: 못 받으면 한 줄로 알리고, 받으면 이번 달부터 남은 단지만 붙인다. 조회 조건은 고정이다
+  lhBody = lhJson([MINE]);
+  shStatus = 503;
+  assert.match(await notices(T0 + 90 * MIN), /^지금 공고 중인 LH 청년 관련 공고 1건 [\s\S]+\n\nSH 청년안심주택 공급계획은 지금 조회하지 못했습니다\.$/);
+  shStatus = 200;
+  const sh = (site, units, month) => ({ 단지명: site, 소재지: site.split(' ')[0], 공급호수: units, '공급(예정)월': month });
+  shBody = { data: [sh('광진구 구의동 683', 85, 3), sh('성북구 석관동 173-1', 62, 12), sh('서초구 서초동 1676-4', 63, 12)] };
+  assert.equal((await notices(T0 + 91 * MIN)).split('\n\n')[1], [
+    'SH 청년안심주택 공급 예정 단지 2곳 (서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털, 2026-12-09 04:46 조회)',
+    '- 12월 | 성북구 석관동 173-1 | 62호',
+    '- 12월 | 서초구 서초동 1676-4 | 63호',
+    '모집공고는 청년안심주택 누리집(https://soco.seoul.go.kr/youth/main/main.do)에서 확인해 주세요. 집톡은 SH 공고를 점검하지 않습니다.',
+  ].join('\n'));
+  assert.deepEqual(Object.fromEntries(new URL(shCalls.at(-1)).searchParams), { page: '1', perPage: '100', returnType: 'JSON', serviceKey: 'k+y/=' });
+  shStatus = 503; // 한 번 받은 계획은 조회가 실패해도 그대로 쓴다
+  assert.match(await notices(T0 + 200 * MIN), /공급 예정 단지 2곳 .+04:46 조회/);
+  shStatus = 200;
+  const shCount = shCalls.length;
+
+  // 주택군 추천: 도착지와 가까운 다섯 곳(여성전용이 더 가까우면 한 곳 더)만 조회해 빠른 순으로 세 곳을 낸다
+  assert.equal(HOUSING.length, 60); assert.equal(HOUSING.reduce((t, h) => t + h.n, 0), 193); assert.equal(HOUSING.filter((h) => h.women).length, 4);
+  upstream = [];
+  assert.match(await recommend('미입력', T0), /^통근 기준 주택군 추천 안 함: .+주택군 60곳/); assert.equal(upstream.length, 0);
+  const KU = { lat: 37.589526, lng: 127.032318 }; // 고려대학교 서울캠퍼스
+  const mins = { '제기동 케이유글로벌하우스 오피스텔': '12분', '종암동 해밀하우스': '17분', '성북구 석관동 173-1': '31분' };
+  const asked = [];
+  toolText = ({ origin, destination }) => {
+    asked.push(origin);
+    assert.equal(destination, '고려대');
+    const p = HOUSING.find((h) => h.q === origin) ?? (origin === '성북구 석관동 173-1' ? { lat: 37.61246, lng: 127.06083 } : null);
+    if (!p) return 'Origin location not found.';
+    const at = origin === '용두동 LOFT129아파트' ? { lat: p.lat + 0.01, lng: p.lng } : p; // 카카오맵이 다른 곳으로 알아들은 경우
+    return `대중교통 길찾기 결과입니다.\n- 출발지: ${origin}\n- 도착지: 고려대학교 서울캠퍼스\n- 총 거리: 2.0km\n- 소요시간: ${mins[origin] ?? '1시간 5분'}\n- 상세 경로는 [카카오맵](https://m.map.kakao.com/scheme/route?sn=a&en=b&sp=${at.lat},${at.lng}&ep=${KU.lat},${KU.lng}&by=PUBLICTRANSIT)을 통해 확인하세요.`;
+  };
+  const rec = (await recommend(' 고려대 ', T0 + 91 * MIN)).split('\n');
+  assert.equal(rec[0], '통근 기준 주택군 추천: 고려대학교 서울캠퍼스까지 대중교통이 빠른 순 (카카오맵, 2026-12-09 04:46 조회, 조회 시각에 따라 달라짐)');
+  assert.equal(rec[1], '1. 동대문제기동(케이유글로벌하우스) | 대중교통 12분, 2.0km | 1호 | 전용 26.7㎡ | 월임대료 1순위 35.7만 원, 2·3순위 43.7만 원');
+  assert.match(rec[2], /^   동대문구 안암로 98 \| 경로 보기: https:\/\/m\.map\.kakao\.com\//);
+  assert.match(rec[3], /^2\. .+ \| 대중교통 1시간 5분, 2\.0km \| /); assert.match(rec[5], /^3\. /);
+  assert.equal(rec[7], '여성만 신청할 수 있는 주택군: 성북종암동(해밀하우스)(여성전용) | 대중교통 17분, 2.0km | 3호 | 전용 45.3~56.5㎡ | 월임대료 1순위 54.4~69.9만 원, 2·3순위 66.8~86.1만 원');
+  assert.match(rec[9], /^고른 방법: 공급주택목록\(2026\. 12\. 3\. 공고 첨부\)의 주택군 60곳 가운데 도착지와 직선거리가 가까운 6곳의 대중교통 시간을 조회했습니다\. 주택군은 한 곳만 신청할 수 있습니다\(공고문 1쪽\)\./);
+  assert.equal(rec[10], '참고: SH 청년안심주택 공급 예정 단지 가운데 위치를 확인한 3곳에서 가장 가까운 곳은 성북구 석관동 173-1(12월 예정, 62호)이고 대중교통 31분입니다. (서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털)');
+  assert.equal(rec.length, 11);
+  assert.ok(!rec.join('\n').includes('LOFT129'), '좌표가 다르게 나온 주택군은 빼야 한다');
+  assert.ok(asked.length <= 8 && new Set(asked).size === asked.length, `길찾기 호출은 처음 한 번, 후보 여섯 곳, SH 한 곳을 넘지 않는다: ${asked.length}`);
+  assert.equal(shCalls.length, shCount); // SH 계획은 받아 둔 것을 쓴다
+  // 도착지를 못 찾거나 서버가 죽어도 문장을 돌려준다
+  toolText = 'Destination location not found.';
+  assert.equal(await recommend('없는곳', T0), "통근 기준 주택군 추천 실패: 카카오맵에서 '없는곳'의 위치를 찾지 못했습니다. 역이나 학교 이름으로 다시 적어 주세요.");
+  toolText = '경로가 없습니다';
+  assert.match(await recommend('제주도', T0), /^통근 기준 주택군 추천 실패: 카카오맵 조회 서버가/);
+  upstreamStatus = 503;
+  assert.equal(await recommend('고려대', T0), '통근 기준 주택군 추천 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.');
+  upstreamStatus = 200; toolText = '';
+  assert.doesNotMatch(await notices(Date.parse('2027-01-05T10:00:00+09:00')), /SH/); // 해가 바뀌면 지난 계획은 붙이지 않는다
+
   // 요청 처리
   const call = (rpc, key = 'local-test-key') => POST(new Request('http://x/mcp', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': key }, body: JSON.stringify(rpc),
@@ -196,7 +263,8 @@ if (mode === 'seed') {
   process.env.MCP_API_KEY = 'local-test-key';
   assert.equal((await (await call({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } })).json()).result.protocolVersion, '2025-11-25');
   assert.equal((await call({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
-  assert.deepEqual((await (await call({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).json()).result.tools.map((t) => t.name), ['KakaoMap-GetPublicTransitDirections', 'KakaotalkCal-CreateEvent', 'LH-GetNoticeStatus', 'LH-ListOpenNotices']);
+  assert.deepEqual((await (await call({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).json()).result.tools.map((t) => t.name), ['KakaoMap-GetPublicTransitDirections', 'KakaotalkCal-CreateEvent', 'LH-GetNoticeStatus', 'LH-ListOpenNotices', 'LH-RecommendHousingByCommute']);
+  assert.match((await (await call({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'LH-RecommendHousingByCommute', arguments: { destination: '미입력' } } })).json()).result.content[0].text, /^통근 기준 주택군 추천 안 함/);
   assert.deepEqual(Object.keys((await (await call({ jsonrpc: '2.0', id: 7, method: 'tools/list' })).json()).result.tools[1].inputSchema.properties), ['confirm']);
   assert.match((await (await call({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'KakaotalkCal-GetEvent', arguments: {} } })).json()).error.message, /Unknown tool/);
   assert.match((await (await call({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'KakaotalkCal-CreateEvent', arguments: {} } })).json()).result.content[0].text, /^일정 등록 안 함/);
