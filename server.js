@@ -1,7 +1,7 @@
 // 컨테이너(Builder의 MCP Server 배포)용 실행 파일. api/mcp.js의 처리기를 node:http로 감싼다.
 // POST는 어느 경로든 MCP 요청으로 처리하고, /mcp가 아닌 GET은 상태 확인용으로 200을 돌려준다.
 import { createServer } from 'node:http';
-import { POST as handle } from './api/mcp.js';
+import { POST as handle, notices } from './api/mcp.js';
 
 const port = Number(process.env.LISTEN_PORT) || 8000; // 플랫폼의 기본 컨테이너 포트(8080은 플랫폼이 쓴다)
 const LIMIT = 65536; // 요청 본문 상한(바이트)
@@ -21,4 +21,7 @@ createServer(async (req, res) => {
     if (!res.headersSent) res.writeHead(500);
     res.end();
   }
-}).listen(port, '0.0.0.0', () => console.log(`ziptalk mcp listening on ${port}`));
+}).listen(port, '0.0.0.0', () => {
+  console.log(`ziptalk mcp listening on ${port}`);
+  notices().catch(() => {}); // 첫 요청이 느리지 않게 LH 공고와 SH 공급계획을 미리 받아 둔다
+});

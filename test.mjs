@@ -194,7 +194,7 @@ if (mode === 'seed') {
   lhBody = lhJson([1, 2, 3, 4, 5, 6, 7].map((n) => row({ PAN_ID: `7${n}`, PAN_NM: `청년 공고 ${n}`, PAN_SS: n % 2 ? '공고중' : '접수중' })));
   const many = (await openNotices(T0 + 80 * MIN)).split('\n');
   assert.equal(many[0], '지금 공고 중인 LH 청년 관련 공고 7건 (LH 분양임대공고문 조회 API, 2026-12-09 04:35 조회)');
-  assert.equal(many.length, 12); assert.equal(many[11], '나머지 2건은 LH청약플러스(https://apply.lh.or.kr)에서 볼 수 있습니다.');
+  assert.equal(many.length, 13); assert.equal(many[11], ''); assert.equal(many[12], '나머지 2건은 LH청약플러스(https://apply.lh.or.kr)에서 볼 수 있습니다.');
 
   // SH 공급계획: 못 받으면 한 줄로 알리고, 받으면 이번 달부터 남은 단지만 붙인다. 조회 조건은 고정이다
   lhBody = lhJson([MINE]);
@@ -203,10 +203,11 @@ if (mode === 'seed') {
   shStatus = 200;
   const sh = (site, units, month) => ({ 단지명: site, 소재지: site.split(' ')[0], 공급호수: units, '공급(예정)월': month });
   shBody = { data: [sh('광진구 구의동 683', 85, 3), sh('성북구 석관동 173-1', 62, 12), sh('서초구 서초동 1676-4', 63, 12)] };
-  assert.equal((await notices(T0 + 91 * MIN)).split('\n\n')[1], [
+  assert.equal((await notices(T0 + 91 * MIN)).split('\n\n').slice(1).join('\n\n'), [
     'SH 청년안심주택 공급 예정 단지 2곳 (서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털, 2026-12-09 04:46 조회)',
     '- 12월 | 성북구 석관동 173-1 | 62호',
     '- 12월 | 서초구 서초동 1676-4 | 63호',
+    '',
     '모집공고는 청년안심주택 누리집(https://soco.seoul.go.kr/youth/main/main.do)에서 확인해 주세요. 집톡은 SH 공고를 점검하지 않습니다.',
   ].join('\n'));
   assert.deepEqual(Object.fromEntries(new URL(shCalls.at(-1)).searchParams), { page: '1', perPage: '100', returnType: 'JSON', serviceKey: 'k+y/=' });
@@ -230,16 +231,16 @@ if (mode === 'seed') {
     const at = origin === '용두동 LOFT129아파트' ? { lat: p.lat + 0.01, lng: p.lng } : p; // 카카오맵이 다른 곳으로 알아들은 경우
     return `대중교통 길찾기 결과입니다.\n- 출발지: ${origin}\n- 도착지: 고려대학교 서울캠퍼스\n- 총 거리: 2.0km\n- 소요시간: ${mins[origin] ?? '1시간 5분'}\n- 상세 경로는 [카카오맵](https://m.map.kakao.com/scheme/route?sn=a&en=b&sp=${at.lat},${at.lng}&ep=${KU.lat},${KU.lng}&by=PUBLICTRANSIT)을 통해 확인하세요.`;
   };
-  const rec = (await recommend(' 고려대 ', T0 + 91 * MIN)).split('\n');
+  const rec = (await recommend(' 고려대 ', T0 + 91 * MIN)).split('\n\n');
   assert.equal(rec[0], '통근 기준 주택군 추천: 고려대학교 서울캠퍼스까지 대중교통이 빠른 순 (카카오맵, 2026-12-09 04:46 조회, 조회 시각에 따라 달라짐)');
-  assert.equal(rec[1], '1. 동대문제기동(케이유글로벌하우스) | 대중교통 12분, 2.0km | 1호 | 전용 26.7㎡ | 월임대료 1순위 35.7만 원, 2·3순위 43.7만 원');
-  assert.match(rec[2], /^   동대문구 안암로 98 \| 경로 보기: https:\/\/m\.map\.kakao\.com\//);
-  assert.match(rec[3], /^2\. .+ \| 대중교통 1시간 5분, 2\.0km \| /); assert.match(rec[5], /^3\. /);
-  assert.equal(rec[7], '여성만 신청할 수 있는 주택군: 성북종암동(해밀하우스)(여성전용) | 대중교통 17분, 2.0km | 3호 | 전용 45.3~56.5㎡ | 월임대료 1순위 54.4~69.9만 원, 2·3순위 66.8~86.1만 원');
-  assert.match(rec[9], /^고른 방법: 공급주택목록\(2026\. 12\. 3\. 공고 첨부\)의 주택군 60곳 가운데 도착지와 직선거리가 가까운 6곳의 대중교통 시간을 조회했습니다\. 주택군은 한 곳만 신청할 수 있습니다\(공고문 1쪽\)\./);
-  assert.equal(rec[10], '참고: SH 청년안심주택 공급 예정 단지 가운데 위치를 확인한 3곳에서 가장 가까운 곳은 성북구 석관동 173-1(12월 예정, 62호)이고 대중교통 31분입니다. (서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털)');
-  assert.equal(rec.length, 11);
-  assert.ok(!rec.join('\n').includes('LOFT129'), '좌표가 다르게 나온 주택군은 빼야 한다');
+  assert.equal(rec[1].split('\n')[0], '1위 동대문제기동(케이유글로벌하우스) | 대중교통 12분, 2.0km | 1호 | 전용 26.7㎡ | 월임대료 1순위 35.7만 원, 2·3순위 43.7만 원');
+  assert.match(rec[1].split('\n')[1], /^동대문구 안암로 98 \| 경로 보기: https:\/\/m\.map\.kakao\.com\//);
+  assert.match(rec[2], /^2위 .+ \| 대중교통 1시간 5분, 2\.0km \| /); assert.match(rec[3], /^3위 /);
+  assert.equal(rec[4].split('\n')[0], '여성만 신청할 수 있는 주택군: 성북종암동(해밀하우스)(여성전용) | 대중교통 17분, 2.0km | 3호 | 전용 45.3~56.5㎡ | 월임대료 1순위 54.4~69.9만 원, 2·3순위 66.8~86.1만 원');
+  assert.match(rec[5], /^고른 방법: 공급주택목록\(2026\. 12\. 3\. 공고 첨부\)의 주택군 60곳 가운데 도착지와 직선거리가 가까운 6곳의 대중교통 시간을 조회했습니다\. 주택군은 한 곳만 신청할 수 있습니다\(공고문 1쪽\)\./);
+  assert.equal(rec[6], '참고: SH 청년안심주택 공급 예정 단지 가운데 위치를 확인한 3곳에서 가장 가까운 곳은 성북구 석관동 173-1(12월 예정, 62호)이고 대중교통 31분입니다. (서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털)');
+  assert.equal(rec.length, 7);
+  assert.ok(!rec.join(' ').includes('LOFT129'), '좌표가 다르게 나온 주택군은 빼야 한다');
   assert.ok(asked.length <= 8 && new Set(asked).size === asked.length, `길찾기 호출은 처음 한 번, 후보 여섯 곳, SH 한 곳을 넘지 않는다: ${asked.length}`);
   assert.equal(shCalls.length, shCount); // SH 계획은 받아 둔 것을 쓴다
   // 도착지를 못 찾거나 서버가 죽어도 문장을 돌려준다

@@ -270,7 +270,7 @@ export async function openNotices(now = Date.now()) {
     `- ${r.PAN_NM} | ${r.CNP_CD_NM} | ${r.PAN_SS} | 마감 ${day(r.CLSG_DT)}${r.PAN_ID === NOTICE.panId ? ' | 집톡 점검 대상' : ''}`,
     `  ${r.DTL_URL}`,
   ]);
-  if (open.length > 5) lines.push(`나머지 ${open.length - 5}건은 ${LH_SITE}에서 볼 수 있습니다.`);
+  if (open.length > 5) lines.push('', `나머지 ${open.length - 5}건은 ${LH_SITE}에서 볼 수 있습니다.`);
   return [`지금 공고 중인 LH 청년 관련 공고 ${open.length}건 ${source}`, ...lines].join('\n');
 }
 
@@ -279,17 +279,21 @@ export async function openNotices(now = Date.now()) {
 let shCache = null;
 async function shPlan(now) {
   if (shCache && Math.abs(now - shCache.at) < 3600000) return shCache;
-  try {
-    const res = await fetch(`${SH_API}?page=1&perPage=100&returnType=JSON&serviceKey=${dataKey()}`, { signal: AbortSignal.timeout(6000) });
-    if (!res.ok) throw new Error(`sh ${res.status}`);
-    const rows = (await res.json()).data
-      .map((r) => ({ site: r['단지명'], units: r['공급호수'], month: r['공급(예정)월'] }))
-      .filter((r) => typeof r.site === 'string' && Number.isInteger(r.month));
-    shCache = { at: now, rows };
-  } catch (e) {
-    if (!shCache) throw e;
+  for (let i = 0; ; i++) {
+    try {
+      const res = await fetch(`${SH_API}?page=1&perPage=100&returnType=JSON&serviceKey=${dataKey()}`, { signal: AbortSignal.timeout(4000) });
+      if (!res.ok) throw new Error(`sh ${res.status}`);
+      const rows = (await res.json()).data
+        .map((r) => ({ site: r['단지명'], units: r['공급호수'], month: r['공급(예정)월'] }))
+        .filter((r) => typeof r.site === 'string' && Number.isInteger(r.month));
+      shCache = { at: now, rows };
+      return shCache;
+    } catch (e) {
+      if (i === 0) continue; // 배포 직후 첫 조회가 한 번 실패한 적이 있어 한 번 더 해 본다
+      if (!shCache) throw e;
+      return shCache;
+    }
   }
-  return shCache;
 }
 // 올해 계획에서 이번 달과 그 뒤에 공급이 잡힌 단지만 남긴다.
 const shUpcoming = (got, now) => {
@@ -306,6 +310,7 @@ async function shLines(now) {
   return [
     `SH 청년안심주택 공급 예정 단지 ${rows.length}곳 (${SH_SOURCE}, ${stamp(got.at)} 조회)`,
     ...rows.map((r) => `- ${r.month}월 | ${r.site} | ${r.units}호`),
+    '',
     `모집공고는 ${SH_SITE}에서 확인해 주세요. 집톡은 SH 공고를 점검하지 않습니다.`,
   ].join('\n');
 }
@@ -364,19 +369,20 @@ export async function recommend(destination, now = Date.now()) {
     const h = r.place;
     return [
       `${label} ${h.name} | 대중교통 ${r.time}${r.distance ? `, ${r.distance}` : ''} | ${h.n}호 | 전용 ${span(h.area, String)}㎡ | 월임대료 1순위 ${span(h.r1, man)}만 원, 2·3순위 ${span(h.r2, man)}만 원`,
-      `   ${h.addr}${h.near ? ` (카카오맵에 건물이 없어 같은 길의 '${h.near}'에서 잰 시간)` : ''}${r.link ? ` | 경로 보기: ${shorten(r.link)}` : ''}`,
-    ];
+      `${h.addr}${h.near ? ` (카카오맵에 건물이 없어 같은 길의 '${h.near}'에서 잰 시간)` : ''}${r.link ? ` | 경로 보기: ${shorten(r.link)}` : ''}`,
+    ].join('\n');
   };
   const top = ranked.filter((r) => !r.place.women).slice(0, 3);
   const forWomen = ranked.find((r) => r.place.women);
+  // 답을 마크다운으로 그리는 화면에서도 줄이 붙지 않게, 목록 표기를 쓰지 않고 덩어리 사이를 한 줄씩 띄운다.
   const lines = [
     `통근 기준 주택군 추천: ${seed.to ?? dest}까지 대중교통이 빠른 순 (카카오맵, ${stamp(now)} 조회, 조회 시각에 따라 달라짐)`,
-    ...top.flatMap((r, i) => item(r, `${i + 1}.`)),
-    ...(forWomen ? item(forWomen, '여성만 신청할 수 있는 주택군:') : []),
+    ...top.map((r, i) => item(r, `${i + 1}위`)),
+    ...(forWomen ? [item(forWomen, '여성만 신청할 수 있는 주택군:')] : []),
     `고른 방법: ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 직선거리가 가까운 ${picks.length}곳의 대중교통 시간을 조회했습니다. 주택군은 한 곳만 신청할 수 있습니다(공고문 1쪽). 임대보증금은 1순위 100만 원, 2·3순위 200만 원이고, 주택목록은 계약 시점에 바뀔 수 있습니다(공급주택목록).`,
   ];
   if (shRoute?.ok && shRoute.min > 0) lines.push(`참고: SH 청년안심주택 공급 예정 단지 가운데 위치를 확인한 ${Object.keys(SH_SITES).length}곳에서 가장 가까운 곳은 ${sh.site}(${sh.month}월 예정, ${sh.units}호)이고 대중교통 ${shRoute.time}입니다. (${SH_SOURCE})`);
-  return lines.join('\n');
+  return lines.join('\n\n');
 }
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
