@@ -323,7 +323,8 @@ export async function notices(now = Date.now()) {
 
 const km = (a, b) => { const r = Math.PI / 180; return 6371 * Math.hypot((b.lng - a.lng) * r * Math.cos(((a.lat + b.lat) / 2) * r), (b.lat - a.lat) * r); };
 const minutes = (s) => (+(s.match(/(\d+)\s*시간/)?.[1] ?? 0)) * 60 + +(s.match(/(\d+)\s*분/)?.[1] ?? 0);
-const span = ([lo, hi], f) => (f(lo) === f(hi) ? f(lo) : `${f(lo)}~${f(hi)}`);
+// 물결표 두 개는 마크다운 화면에서 취소선이 되므로 범위는 붙임표로 적는다
+const span = ([lo, hi], f) => (f(lo) === f(hi) ? f(lo) : `${f(lo)}-${f(hi)}`);
 const man = (won) => (won / 10000).toFixed(1); // 만 원, 소수 한 자리
 const NEAR = 5; // 대중교통 시간을 조회할 주택군 수
 // 도착지 좌표를 얻으려고 처음 한 번 부를 때 쓰는 주택군. 가운데에 있는 곳일수록 뒤의 후보에 다시 들 가능성이 크다.
