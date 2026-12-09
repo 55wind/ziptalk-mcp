@@ -7,7 +7,7 @@
 // 밖의 서버가 실패해도 오류 대신 "조회 실패", "등록 실패" 문장을 돌려주어 Builder 흐름이 멈추지 않게 한다.
 // 환경 변수: KV_REST_API_URL, KV_REST_API_TOKEN (Upstash Redis REST), DATA_GO_KR_KEY (공공데이터포털 인증키).
 // MCP_API_KEY를 두면 x-api-key 헤더를 검사한다.
-import { HOUSING, SH_SITES } from './housing.js';
+import { HOUSING, DORM_HOUSING, SH_SITES } from './housing.js';
 
 const UPSTREAM = 'https://playmcp.kakao.com/mcp';
 const TOKEN_URL = 'https://playauth.kakao.com/playmcp/oauth2/token';
@@ -17,8 +17,11 @@ const KEY = 'playmcp:token';
 const CONFIRM = '일정 등록 확인';
 // 등록할 일정은 이 하나로 고정한다(공고문 6쪽의 청약 신청 기간). 호출하는 쪽이 제목이나 시각을 바꿀 수 없다.
 const EVENT = { title: '[집톡] LH 서울 26년 4차 청년 매입임대 청약 신청', startAt: '2026-12-14T10:00:00', endAt: '2026-12-16T16:00:00' };
-// 집톡이 점검하는 공고 하나. panId는 LH청약플러스 공고 주소와 LH 공고 조회 API의 PAN_ID에 쓰이는 값이다.
+// 집톡이 점검하는 공고 두 건. panId는 LH청약플러스 공고 주소와 LH 공고 조회 API의 PAN_ID에 쓰이는 값이다.
 const NOTICE = { id: 'LH-SEOUL-2026-4', panId: '2015122300021160', name: '26년 4차 청년 매입임대주택', posted: '2026. 12. 3.' };
+const DORM = { id: 'LH-SEOUL-2026-4-DORM', panId: '2015122300021163', name: '26년 4차 기숙사형 청년주택', posted: '2026. 12. 3.' };
+// 기숙사형 식별자가 청년 매입임대 식별자를 품고 있으므로 기숙사형부터 본다.
+const pickNotice = (s) => (typeof s !== 'string' ? null : s.includes(DORM.id) ? DORM : s.includes(NOTICE.id) ? NOTICE : null);
 const LH_API = 'https://apis.data.go.kr/B552555/lhLeaseNoticeInfo1/lhLeaseNoticeInfo1';
 const LH_SITE = 'LH청약플러스(https://apply.lh.or.kr)';
 const LH_SOURCE = 'LH 분양임대공고문 조회 API';
@@ -29,6 +32,7 @@ const SH_YEAR = 2026;
 const SH_SOURCE = '서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털';
 const SH_SITE = '청년안심주택 누리집(https://soco.seoul.go.kr/youth/main/main.do)';
 const LIST_SOURCE = '공급주택목록(2026. 12. 3. 공고 첨부)';
+const DORM_LIST_SOURCE = '기숙사형 청년주택 공급주택목록(2026. 12. 3. 공고 첨부)';
 const text = (description) => ({ type: 'string', description });
 const TOOLS = [
   {
@@ -43,8 +47,8 @@ const TOOLS = [
   },
   {
     name: 'LH-GetNoticeStatus',
-    description: `공공데이터포털의 ${LH_SOURCE}를 불러 LH 서울 26년 4차 청년 매입임대 공고의 지금 상태(공고중, 접수중, 접수마감), 게시일, 마감일, 정정공고 표시 여부를 한두 줄로 돌려준다. notice에 "${NOTICE.id}"가 들어 있을 때만 조회한다.`,
-    inputSchema: { type: 'object', properties: { notice: text(`공고 식별자. "${NOTICE.id}"가 들어 있어야 조회한다`) }, required: ['notice'] },
+    description: `공공데이터포털의 ${LH_SOURCE}를 불러 LH 서울 26년 4차 청년 매입임대 공고나 기숙사형 청년주택 공고의 지금 상태(공고중, 접수중, 접수마감), 게시일, 마감일, 정정공고 표시 여부를 한두 줄로 돌려준다. notice에 "${NOTICE.id}"나 "${DORM.id}"가 들어 있을 때만 조회한다.`,
+    inputSchema: { type: 'object', properties: { notice: text(`공고 식별자. "${NOTICE.id}"나 "${DORM.id}"가 들어 있어야 조회한다`) }, required: ['notice'] },
   },
   {
     name: 'LH-ListOpenNotices',
@@ -53,8 +57,8 @@ const TOOLS = [
   },
   {
     name: 'LH-RecommendHousingByCommute',
-    description: `LH 서울 26년 4차 청년 매입임대 ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 가까운 곳의 대중교통 시간을 PlayMCP 카카오맵으로 조회해, 빠른 순으로 세 곳을 공급 호수, 전용면적, 월임대료, 경로 링크와 함께 돌려준다. SH 청년안심주택 공급 예정 단지 가운데 가장 가까운 곳의 시간도 덧붙인다.`,
-    inputSchema: { type: 'object', properties: { destination: text('통근하거나 통학할 곳의 장소 이름') }, required: ['destination'] },
+    description: `LH 서울 26년 4차 청년 매입임대 ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 가까운 곳의 대중교통 시간을 PlayMCP 카카오맵으로 조회해, 빠른 순으로 세 곳을 공급 호수, 전용면적, 월임대료, 경로 링크와 함께 돌려준다. destination의 첫 줄에 "${DORM.id}"를 적고 다음 줄에 장소를 적으면 ${DORM_LIST_SOURCE}의 주택군 ${DORM_HOUSING.length}곳에서 고른다. SH 청년안심주택 공급 예정 단지 가운데 가장 가까운 곳의 시간도 덧붙인다.`,
+    inputSchema: { type: 'object', properties: { destination: text('통근하거나 통학할 곳의 장소 이름. 첫 줄에 공고 식별자를 적을 수 있다') }, required: ['destination'] },
   },
 ];
 
@@ -247,16 +251,17 @@ async function lhNotices(now) {
 
 // 지시문이 답 머리에 그대로 옮겨 적을 문장을 만든다. 어떤 경우에도 오류를 내지 않는다.
 export async function noticeStatus(notice, now = Date.now()) {
-  if (typeof notice !== 'string' || !notice.includes(NOTICE.id)) return '공고 조회 안 함: 집톡이 점검하는 공고가 아닙니다.';
+  const target = pickNotice(notice);
+  if (!target) return '공고 조회 안 함: 집톡이 점검하는 공고가 아닙니다.';
   let got;
   try { got = await lhNotices(now); } catch { return '공고 조회 실패: LH 공고 조회 서버가 응답하지 않았습니다. 판정에는 영향이 없습니다.'; }
   // 정정공고는 "[정정공고][지역본부] 같은 이름"으로 따로 올라온다. 공고 ID가 같거나 이름이 같은 줄을 모두 이 공고로 본다.
-  const rows = got.rows.filter((r) => r.PAN_ID === NOTICE.panId || (r.PAN_NM.includes('서울') && r.PAN_NM.includes(NOTICE.name)));
+  const rows = got.rows.filter((r) => r.PAN_ID === target.panId || (r.PAN_NM.includes('서울') && r.PAN_NM.includes(target.name)));
   if (!rows.length) return '공고 조회 실패: LH 공고 조회 결과에 이 공고가 없습니다. 판정에는 영향이 없습니다.';
-  const mine = rows.find((r) => r.PAN_ID === NOTICE.panId) ?? rows[0];
+  const mine = rows.find((r) => r.PAN_ID === target.panId) ?? rows[0];
   const corrected = rows.some((r) => /정정/.test(`${r.PAN_NM}${r.PAN_SS}`));
   const line = `LH 공고 조회: ${mine.PAN_SS}, 게시 ${day(mine.PAN_NT_ST_DT ?? mine.PAN_DT)}, 마감 ${day(mine.CLSG_DT)}, 정정공고 표시 ${corrected ? '있음' : '없음'} (${LH_SOURCE}, ${stamp(got.at)} 조회)`;
-  return corrected ? `${line}\n주의: 정정공고가 올라와 있습니다. 규칙표 v1은 ${NOTICE.posted} 공고 기준이므로 LH청약플러스에서 정정 내용을 확인하세요.` : line;
+  return corrected ? `${line}\n주의: 정정공고가 올라와 있습니다. 규칙표 v1은 ${target.posted} 공고 기준이므로 LH청약플러스에서 정정 내용을 확인하세요.` : line;
 }
 
 // 지원 범위 밖 안내 뒤에 붙일 공고 목록을 만든다. 어떤 경우에도 오류를 내지 않는다.
@@ -267,7 +272,7 @@ export async function openNotices(now = Date.now()) {
   const source = `(${LH_SOURCE}, ${stamp(got.at)} 조회)`;
   if (!open.length) return `지금 공고 중인 LH 청년 관련 공고가 없습니다. ${source}`;
   const lines = open.slice(0, 5).flatMap((r) => [
-    `- ${r.PAN_NM} | ${r.CNP_CD_NM} | ${r.PAN_SS} | 마감 ${day(r.CLSG_DT)}${r.PAN_ID === NOTICE.panId ? ' | 집톡 점검 대상' : ''}`,
+    `- ${r.PAN_NM} | ${r.CNP_CD_NM} | ${r.PAN_SS} | 마감 ${day(r.CLSG_DT)}${[NOTICE.panId, DORM.panId].includes(r.PAN_ID) ? ' | 집톡 점검 대상' : ''}`,
     `  ${r.DTL_URL}`,
   ]);
   if (open.length > 5) lines.push('', `나머지 ${open.length - 5}건은 ${LH_SITE}에서 볼 수 있습니다.`);
@@ -334,7 +339,12 @@ const SEEDS = [...HOUSING].sort((a, b) => km(a, center) - km(b, center)).slice(0
 // 통근할 곳에서 대중교통으로 가까운 주택군 세 곳을 고른다. 판정 답 뒤에 그대로 붙는다. 어떤 경우에도 오류를 내지 않는다.
 // ponytail: 60곳을 다 조회하지 않고 직선거리로 가까운 5곳만 조회한다. 더 정확히 하려면 NEAR를 늘린다(호출이 그만큼 는다).
 export async function recommend(destination, now = Date.now()) {
-  if (blank(destination)) return `통근 기준 주택군 추천 안 함: 통근하거나 통학할 곳을 학교, 직장, 역 이름으로 적으면 이 공고의 주택군 ${HOUSING.length}곳 가운데 대중교통으로 가까운 세 곳을 골라 드립니다.`;
+  // 흐름은 "공고 식별자 줄바꿈 장소"로 넘긴다. 첫 줄이 기숙사형 식별자이면 기숙사형 주택군에서 고르고, 그 밖에는 청년 매입임대 주택군에서 고른다.
+  const head = typeof destination === 'string' ? destination.match(/^\s*([A-Z][A-Z0-9-]*)[ \t]*\n([\s\S]*)$/) : null;
+  if (head) destination = head[2];
+  const dorm = pickNotice(head?.[1]) === DORM;
+  const LIST = dorm ? DORM_HOUSING : HOUSING;
+  if (blank(destination)) return `통근 기준 주택군 추천 안 함: 통근하거나 통학할 곳을 학교, 직장, 역 이름으로 적으면 이 공고의 주택군 ${LIST.length}곳 가운데 대중교통으로 가까운 세 곳을 골라 드립니다.`;
   const dest = destination.trim().slice(0, 40);
   const down = '통근 기준 주택군 추천 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.';
   let call;
@@ -355,8 +365,8 @@ export async function recommend(destination, now = Date.now()) {
       : down;
   }
   const byDistance = (list) => [...list].sort((a, b) => km(a, seed.ep) - km(b, seed.ep));
-  const open = byDistance(HOUSING.filter((h) => !h.women)).slice(0, NEAR);
-  const women = byDistance(HOUSING.filter((h) => h.women))[0];
+  const open = byDistance(LIST.filter((h) => !h.women)).slice(0, NEAR);
+  const women = byDistance(LIST.filter((h) => h.women))[0];
   const picks = women && km(women, seed.ep) < km(open.at(-1), seed.ep) ? [...open, women] : open;
   let sh = null;
   try { sh = byDistance(shUpcoming(await shPlan(now), now).filter((r) => SH_SITES[r.site]).map((r) => ({ ...r, ...SH_SITES[r.site] })))[0] ?? null; } catch { /* SH 계획을 못 받으면 참고 줄만 뺀다 */ }
@@ -369,7 +379,9 @@ export async function recommend(destination, now = Date.now()) {
   const item = (r, label) => {
     const h = r.place;
     return [
-      `${label} ${h.name} | 대중교통 ${r.time}${r.distance ? `, ${r.distance}` : ''} | ${h.n}호 | 전용 ${span(h.area, String)}㎡ | 월임대료 1순위 ${span(h.r1, man)}만 원, 2·3순위 ${span(h.r2, man)}만 원`,
+      dorm
+        ? `${label} ${h.name} | 대중교통 ${r.time}${r.distance ? `, ${r.distance}` : ''} | ${h.n}호 | ${h.sex} | 전용 ${span(h.area, String)}㎡ | 월임대료 ${span(h.rent, man)}만 원`
+        : `${label} ${h.name} | 대중교통 ${r.time}${r.distance ? `, ${r.distance}` : ''} | ${h.n}호 | 전용 ${span(h.area, String)}㎡ | 월임대료 1순위 ${span(h.r1, man)}만 원, 2·3순위 ${span(h.r2, man)}만 원`,
       `${h.addr}${h.near ? ` (카카오맵에 건물이 없어 같은 길의 '${h.near}'에서 잰 시간)` : ''}${r.link ? ` | 경로 보기: ${shorten(r.link)}` : ''}`,
     ].join('\n');
   };
@@ -380,7 +392,9 @@ export async function recommend(destination, now = Date.now()) {
     `통근 기준 주택군 추천: ${seed.to ?? dest}까지 대중교통이 빠른 순 (카카오맵, ${stamp(now)} 조회, 조회 시각에 따라 달라짐)`,
     ...top.map((r, i) => item(r, `${i + 1}위`)),
     ...(forWomen ? [item(forWomen, '여성만 신청할 수 있는 주택군:')] : []),
-    `고른 방법: ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 직선거리가 가까운 ${picks.length}곳의 대중교통 시간을 조회했습니다. 주택군은 한 곳만 신청할 수 있습니다(공고문 1쪽). 임대보증금은 1순위 100만 원, 2·3순위 200만 원이고, 주택목록은 계약 시점에 바뀔 수 있습니다(공급주택목록).`,
+    dorm
+      ? `고른 방법: ${DORM_LIST_SOURCE}의 주택군 ${LIST.length}곳 가운데 도착지와 직선거리가 가까운 ${picks.length}곳의 대중교통 시간을 조회했습니다. 주택군은 한 곳만 신청할 수 있고, 성별용도가 본인과 다른 주택에 신청하면 부적격입니다(공고문 1쪽). 임대보증금은 60만 원이고, 주택목록은 계약 시점에 바뀔 수 있습니다(공급주택목록).`
+      : `고른 방법: ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 직선거리가 가까운 ${picks.length}곳의 대중교통 시간을 조회했습니다. 주택군은 한 곳만 신청할 수 있습니다(공고문 1쪽). 임대보증금은 1순위 100만 원, 2·3순위 200만 원이고, 주택목록은 계약 시점에 바뀔 수 있습니다(공급주택목록).`,
   ];
   if (shRoute?.ok && shRoute.min > 0) lines.push(`참고: SH 청년안심주택 공급 예정 단지 가운데 위치를 확인한 ${Object.keys(SH_SITES).length}곳에서 가장 가까운 곳은 ${sh.site}(${sh.month}월 예정, ${sh.units}호)이고 대중교통 ${shRoute.time}입니다. (${SH_SOURCE})`);
   return lines.join('\n\n');
@@ -399,7 +413,7 @@ async function handle(request) {
   const fail = (code, message) => json(200, { jsonrpc: '2.0', id: rpc.id, error: { code, message } });
   switch (rpc.method) {
     case 'initialize':
-      return ok({ protocolVersion: rpc.params?.protocolVersion ?? PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'ziptalk-tools', version: '1.2.0' } });
+      return ok({ protocolVersion: rpc.params?.protocolVersion ?? PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'ziptalk-tools', version: '1.3.0' } });
     case 'ping':
       return ok({});
     case 'tools/list':

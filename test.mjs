@@ -7,7 +7,7 @@ import http from 'node:http';
 
 process.env.MCP_API_KEY ??= 'local-test-key';
 const { store, accessToken, commute, schedule, noticeStatus, openNotices, notices, recommend, POST, GET } = await import('./api/mcp.js');
-const { HOUSING } = await import('./api/housing.js');
+const { HOUSING, DORM_HOUSING } = await import('./api/housing.js');
 const [mode, file] = process.argv.slice(2);
 const fromFile = () => {
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -164,7 +164,7 @@ if (mode === 'seed') {
     '지금 공고 중인 LH 청년 관련 공고 2건 (LH 분양임대공고문 조회 API, 2026-12-09 03:15 조회)',
     '- [서울지역본부] 26년 4차 청년 매입임대주택 예비입주자 모집공고 | 서울특별시 | 공고중 | 마감 2026. 12. 16. | 집톡 점검 대상',
     '  https://apply.lh.or.kr/a',
-    '- [서울지역본부] 26년 4차 기숙사형 청년주택 예비입주자 모집 공고 | 서울특별시 | 공고중 | 마감 2026. 12. 16.',
+    '- [서울지역본부] 26년 4차 기숙사형 청년주택 예비입주자 모집 공고 | 서울특별시 | 공고중 | 마감 2026. 12. 16. | 집톡 점검 대상',
     '  https://apply.lh.or.kr/b',
   ].join('\n'));
   assert.equal(lhCalls.length, 1); // 5분 안에는 다시 부르지 않는다
@@ -175,6 +175,8 @@ if (mode === 'seed') {
   // 원래 공고 줄이 사라지고 정정공고만 다른 공고 ID로 남아도 이름으로 찾는다
   lhBody = lhJson([row({ PAN_ID: '9', PAN_NM: '[정정공고][서울지역본부] 26년 4차 청년 매입임대주택 예비입주자 모집공고', PAN_NT_ST_DT: '2026.12.10', PAN_SS: '접수중' }), DORM]);
   assert.match(await noticeStatus(ID, T0 + 12 * MIN), /^LH 공고 조회: 접수중, 게시 2026\. 12\. 10\., 마감 2026\. 12\. 16\., 정정공고 표시 있음 \(LH 분양임대공고문 조회 API, 2026-12-09 03:27 조회\)\n주의:/);
+  // 기숙사형 공고는 기숙사형 줄만 본다. 식별자가 청년 매입임대 식별자를 품고 있어도 섞이지 않는다
+  assert.equal(await noticeStatus('공고: LH-SEOUL-2026-4-DORM', T0 + 12 * MIN), 'LH 공고 조회: 공고중, 게시 2026. 12. 3., 마감 2026. 12. 16., 정정공고 표시 없음 (LH 분양임대공고문 조회 API, 2026-12-09 03:27 조회)');
   // 서버가 죽으면 30분 안의 지난 결과를 쓰고, 그 뒤에는 문장을 돌려준다
   lhStatus = 503;
   assert.match(await noticeStatus(ID, T0 + 20 * MIN), /03:27 조회/);
@@ -226,7 +228,7 @@ if (mode === 'seed') {
   toolText = ({ origin, destination }) => {
     asked.push(origin);
     assert.equal(destination, '고려대');
-    const p = HOUSING.find((h) => h.q === origin) ?? (origin === '성북구 석관동 173-1' ? { lat: 37.61246, lng: 127.06083 } : null);
+    const p = [...HOUSING, ...DORM_HOUSING].find((h) => h.q === origin) ?? (origin === '성북구 석관동 173-1' ? { lat: 37.61246, lng: 127.06083 } : null);
     if (!p) return 'Origin location not found.';
     const at = origin === '용두동 LOFT129아파트' ? { lat: p.lat + 0.01, lng: p.lng } : p; // 카카오맵이 다른 곳으로 알아들은 경우
     return `대중교통 길찾기 결과입니다.\n- 출발지: ${origin}\n- 도착지: 고려대학교 서울캠퍼스\n- 총 거리: 2.0km\n- 소요시간: ${mins[origin] ?? '1시간 5분'}\n- 상세 경로는 [카카오맵](https://m.map.kakao.com/scheme/route?sn=a&en=b&sp=${at.lat},${at.lng}&ep=${KU.lat},${KU.lng}&by=PUBLICTRANSIT)을 통해 확인하세요.`;
@@ -243,6 +245,20 @@ if (mode === 'seed') {
   assert.ok(!rec.join(' ').includes('LOFT129'), '좌표가 다르게 나온 주택군은 빼야 한다');
   assert.ok(asked.length <= 8 && new Set(asked).size === asked.length, `길찾기 호출은 처음 한 번, 후보 여섯 곳, SH 한 곳을 넘지 않는다: ${asked.length}`);
   assert.equal(shCalls.length, shCount); // SH 계획은 받아 둔 것을 쓴다
+  // 기숙사형: 첫 줄의 공고 식별자로 기숙사형 주택군 14곳에서 고르고 성별용도를 적는다. 청년 매입임대 식별자나 식별자 없는 글은 60곳에서 고른다
+  assert.equal(DORM_HOUSING.length, 14); assert.equal(DORM_HOUSING.reduce((t, h) => t + h.n, 0), 46);
+  assert.match(await recommend('LH-SEOUL-2026-4-DORM\n미입력', T0), /^통근 기준 주택군 추천 안 함: .+주택군 14곳/);
+  mins['청량리동 에이플러스청량'] = '15분';
+  asked.length = 0;
+  const drec = (await recommend('LH-SEOUL-2026-4-DORM\n고려대', T0 + 91 * MIN)).split('\n\n');
+  assert.equal(drec[0], '통근 기준 주택군 추천: 고려대학교 서울캠퍼스까지 대중교통이 빠른 순 (카카오맵, 2026-12-09 04:46 조회, 조회 시각에 따라 달라짐)');
+  assert.equal(drec[1].split('\n')[0], '1위 동대문청량리동(에이플러스청량) | 대중교통 15분, 2.0km | 3호 | 남성전용과 여성전용(층별) | 전용 15.1-17.4㎡ | 월임대료 22.7-26.7만 원');
+  assert.match(drec[1].split('\n')[1], /^동대문구 왕산로 297 \| 경로 보기: /);
+  assert.match(drec[2], /^2위 /); assert.match(drec[3], /^3위 /);
+  assert.match(drec[4], /^고른 방법: 기숙사형 청년주택 공급주택목록\(2026\. 12\. 3\. 공고 첨부\)의 주택군 14곳 가운데 도착지와 직선거리가 가까운 5곳의 대중교통 시간을 조회했습니다\. .+성별용도.+임대보증금은 60만 원/);
+  assert.match(drec[5], /^참고: SH 청년안심주택/); assert.equal(drec.length, 6);
+  assert.ok(asked.every((q) => !HOUSING.some((h) => h.q === q) || q === asked[0]), '기숙사형 추천은 처음 한 번 말고는 청년 매입임대 주택군을 조회하지 않는다');
+  assert.match((await recommend('LH-SEOUL-2026-4\n고려대', T0 + 91 * MIN)).split('\n\n')[1], /^1위 동대문제기동\(케이유글로벌하우스\)/);
   // 도착지를 못 찾거나 서버가 죽어도 문장을 돌려준다
   toolText = 'Destination location not found.';
   assert.equal(await recommend('없는곳', T0), "통근 기준 주택군 추천 실패: 카카오맵에서 '없는곳'의 위치를 찾지 못했습니다. 역이나 학교 이름으로 다시 적어 주세요.");
