@@ -73,6 +73,7 @@ if (mode === 'seed') {
   let throttle = 0, throttleRetryAfter = null;
   let omitSessionId = false;
   let forceUnauthorizedOnce = false;
+  let rejectAccess = null; // 이 액세스 토큰이면 게이트웨이가 모든 요청을 401로 거절
   let sseMode = false;
   let isErrorResult = false;
   let playmcpDelay = 0, inFlightPlaymcp = 0, maxInFlightPlaymcp = 0;
@@ -106,6 +107,7 @@ if (mode === 'seed') {
         return new Response('', { status: 429, headers: h });
       }
       if (upstreamStatus !== 200) return new Response('down', { status: upstreamStatus });
+      if (rejectAccess && init.headers.authorization === `Bearer ${rejectAccess}`) return new Response('unauthorized', { status: 401 });
       const rpc = JSON.parse(init.body);
       if (rpc.method === 'initialize') {
         const hdrs = omitSessionId ? {} : { 'mcp-session-id': 'sid' };
@@ -208,18 +210,31 @@ if (mode === 'seed') {
   isErrorResult = false;
   sseMode = false;
 
-  // 401 응답 시 accessToken()으로 토큰을 갱신하고 세션을 다시 열어 성공한다
+  // tools/call이 401을 한 번 받으면(게이트웨이가 세션을 잊음) 같은 토큰으로 세션만 다시 열고, 갱신 토큰은 돌리지 않는다
   forceUnauthorizedOnce = true;
   const refBefore401 = refreshes;
+  upstream = [];
   assert.match(await commute('한성대입구역', '고려대', C0), /^성신여대입구역 → 고려대/);
-  assert.equal(refreshes, refBefore401 + 1, '401 재시도 시 토큰을 갱신해야 한다');
+  assert.equal(refreshes, refBefore401, 'tools/call 401 한 번으로 갱신 토큰을 돌리면 안 된다');
+  assert.equal(upstream.filter((u) => JSON.parse(u.body).method === 'initialize').length, 1, '세션을 다시 열어야 한다');
+  // 게이트웨이가 지금 토큰을 세션 열기까지 거절하면 그때 한 번 갱신한다(앞 시험의 갱신 시각은 지워 10분 제한 밖으로 둔다)
+  { const tk = JSON.parse(mem.get('playmcp:token')); delete tk.refreshedAt; mem.set('playmcp:token', JSON.stringify(tk)); }
+  rejectAccess = `a${refreshes}`;
+  assert.match(await commute('삼선교', '고려대', C0), /^성신여대입구역 → 고려대/);
+  assert.equal(refreshes, refBefore401 + 1, '세션 열기가 401이면 토큰을 갱신해야 한다');
   assert.equal(upstream.at(-1).headers.authorization, `Bearer a${refreshes}`);
+  assert.ok(JSON.parse(mem.get('playmcp:token')).refreshedAt > 0, '갱신 시각을 남겨야 한다');
+  // 갱신한 토큰도 곧바로 거절되면 10분 안에는 다시 돌리지 않고 실패 문장을 돌려준다
+  rejectAccess = `a${refreshes}`;
+  assert.equal(await commute('돈암동', '고려대', C0), '통근 조회 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.');
+  assert.equal(refreshes, refBefore401 + 1, '10분 안에 갱신 토큰을 다시 돌리면 안 된다');
+  rejectAccess = null;
 
-  // 동시 호출 상한(최대 3) 및 routeCache 200건 상한
+  // 동시 호출 상한(최대 6) 및 routeCache 200건 상한
   playmcpDelay = 25;
   inFlightPlaymcp = 0; maxInFlightPlaymcp = 0;
   await Promise.all(Array.from({ length: 8 }, (_, i) => commute(`출발${i}`, '목적지', C0)));
-  assert.ok(maxInFlightPlaymcp <= 3 && maxInFlightPlaymcp >= 2, `동시 호출 상한 위반: ${maxInFlightPlaymcp}`);
+  assert.ok(maxInFlightPlaymcp <= 6 && maxInFlightPlaymcp >= 4, `동시 호출 상한 위반: ${maxInFlightPlaymcp}`);
   playmcpDelay = 0;
 
   // 캐시 최대 200건 상한 확인 (201건 넣으면 첫 번째 키가 밀려난다)
@@ -265,7 +280,7 @@ if (mode === 'seed') {
   const WHAT = '[집톡] 청약 신청, 2099-12-14 10:00부터 2099-12-16 16:00까지 (집톡에 연결된 카카오 계정의 톡캘린더)';
   assert.match(await schedule('일정을 등록해 줘', EVENT), /^일정 등록 안 함: "일정 등록 확인"이라고/);
   assert.match(await schedule(undefined, EVENT), /^일정 등록 안 함/);
-  for (const neg of ['일정 등록 확인 안 해', '일정 등록 확인안함', '일정 등록 확인 취소', '일정 등록 확인 말고', '아니 일정 등록 확인']) {
+  for (const neg of ['일정 등록 확인 안 해', '일정 등록 확인안함', '일정 등록 확인 취소', '일정 등록 확인 말고', '아니 일정 등록 확인', '일정 등록 확인하지 마', '일정 등록 확인 하지마세요', '일정 등록 확인은 어떻게 해?', '안녕하세요 일정 등록 확인', '청약 일정 캘린더에 등록해줘']) {
     assert.match(await schedule(neg, EVENT), /^일정 등록 안 함/, `부정어를 차단해야 한다: ${neg}`);
   }
   assert.match(await schedule('일정 등록 확인', { ...EVENT, startAt: '2099-12-14 10:00' }), /^일정 등록 실패: 등록할 일정의 제목이나 시각/);
@@ -290,6 +305,9 @@ if (mode === 'seed') {
   assert.deepEqual(created, [{ title: EVENT.title, time: { startAt: EVENT.startAt, endAt: EVENT.endAt } }]);
   assert.deepEqual(JSON.parse(upstream.findLast((u) => JSON.parse(u.body).params?.name === 'KakaotalkCal-GetEvent').body).params.arguments, { from: '2099-12-14', to: '2099-12-17' });
   assert.equal(await schedule('일정 등록 확인', EVENT), `이미 등록되어 있습니다: ${WHAT}`);
+  for (const ok of ['일정등록확인', '"일정 등록 확인" 부탁드립니다.', '일정 등록 확인해 주세요', '예 일정 등록 확인']) {
+    assert.equal(await schedule(ok, EVENT), `이미 등록되어 있습니다: ${WHAT}`, `확인 문구로 봐야 한다: ${ok}`);
+  }
   assert.equal(created.length, 1); assert.equal(mem.has('playmcp:calendar:lock'), false);
 
   // 5. LH 공고 조회: 공백 정규화, 정정공고 최신 상태/마감일 우선, 규칙표 v2 경고, 동시 요청 중복 제거, 우선순위 정렬
@@ -442,22 +460,25 @@ if (mode === 'seed') {
   // 기숙사형(성별 미지정): 공용(층별)만 Top 3, 여성전용/남성전용은 아래 별도 줄, DORM_SEEDS 사용 및 재사용
   assert.equal(DORM_HOUSING.length, 14); assert.equal(DORM_HOUSING.reduce((t, h) => t + h.n, 0), 46);
   assert.match(await recommend('LH-SEOUL-2026-4-DORM\n미입력', T0), /^통근 기준 주택군 추천 안 함: .+주택군 14곳/);
+  asked.length = 0;
+  assert.equal(await recommend('OTHER\n미입력', T0), '통근 기준 주택군 추천 안 함: 집톡이 점검하는 공고가 아닙니다.');
+  assert.equal(await recommend('OTHER\n강남역', T0), '통근 기준 주택군 추천 안 함: 집톡이 점검하는 공고가 아닙니다.');
+  assert.equal(asked.length, 0, '범위 밖 공고는 카카오맵을 부르지 않는다');
   mins['청량리동 에이플러스청량'] = '15분';
   mins['휘경동 노블'] = '14분';
   mins['장안동 케이타워'] = '18분';
   asked.length = 0;
   const drec = (await recommend('LH-SEOUL-2026-4-DORM\n고려대', T0 + 91 * MIN)).split('\n\n');
+  // 성별을 모르면 성별용도와 상관없이 가까운 5곳을 조회해 빠른 순으로 적고, 줄마다 성별용도를 적는다(1.0.5와 같음)
   assert.equal(drec[0], '통근 기준 주택군 추천: 고려대학교 서울캠퍼스까지 대중교통이 빠른 순 (카카오맵, 2026-12-09 04:46 조회, 조회 시각에 따라 달라짐)');
-  assert.equal(drec[1].split('\n')[0], '1위 동대문청량리동(에이플러스청량) | 대중교통 15분, 2.0km | 3호 | 남성전용과 여성전용(층별) | 전용 15.1-17.4㎡ | 월임대료 22.7-26.7만 원');
-  assert.match(drec[1].split('\n')[1], /^동대문구 왕산로 297 \| 경로 보기: /);
-  // 2위는 동점(1시간 5분) 중 호수 많은 주함해븐타워(9호), 3위는 대보마로니에시티(5호) — 모두 층별 공용
-  assert.match(drec[2], /^2위 종로연지동\(주함해븐타워\) \| .+ \| 9호 \| 남성전용과 여성전용\(층별\)/);
-  assert.match(drec[3], /^3위 종로연지동\(대보마로니에시티\) \| .+ \| 5호 \| 남성전용과 여성전용\(층별\)/);
-  assert.equal(drec[4].split('\n')[0], '여성만 신청할 수 있는 주택군: 동대문휘경동(노블) | 대중교통 14분, 2.0km | 3호 | 여성전용 | 전용 14-17.4㎡ | 월임대료 30.8-37.7만 원');
-  assert.equal(drec[5].split('\n')[0], '남성만 신청할 수 있는 주택군: 동대문장안동(케이타워) | 대중교통 18분, 2.0km | 4호 | 남성전용 | 전용 18.8-22.7㎡ | 월임대료 27.7-34.9만 원');
-  assert.match(drec[6], /^고른 방법: 기숙사형 청년주택 공급주택목록\(2026\. 12\. 3\. 공고 첨부\)의 주택군 14곳 가운데 도착지와 직선거리가 가까운 7곳의 대중교통 시간을 조회했습니다\. .+성별용도.+임대보증금은 60만 원/);
-  assert.match(drec[7], /^참고: SH 청년안심주택/);
-  assert.equal(drec.length, 8);
+  assert.equal(drec[1].split('\n')[0], '1위 동대문휘경동(노블) | 대중교통 14분, 2.0km | 3호 | 여성전용 | 전용 14-17.4㎡ | 월임대료 30.8-37.7만 원');
+  assert.match(drec[1].split('\n')[1], /^동대문구 망우로 91 \| 경로 보기: /);
+  assert.equal(drec[2].split('\n')[0], '2위 동대문청량리동(에이플러스청량) | 대중교통 15분, 2.0km | 3호 | 남성전용과 여성전용(층별) | 전용 15.1-17.4㎡ | 월임대료 22.7-26.7만 원');
+  assert.match(drec[3], /^3위 동대문장안동\(케이타워\) \| 대중교통 18분.+\| 4호 \| 남성전용 \|/);
+  assert.match(drec[4], /^고른 방법: 기숙사형 청년주택 공급주택목록\(2026\. 12\. 3\. 공고 첨부\)의 주택군 14곳 가운데 도착지와 직선거리가 가까운 5곳의 대중교통 시간을 조회했습니다\. 주택군은 한 곳만.+성별용도.+임대보증금은 60만 원/);
+  assert.match(drec[5], /^참고: SH 청년안심주택/);
+  assert.equal(drec.length, 6);
+  assert.ok(!drec.join('\n').includes('신청할 수 있는 주택군:'), '성별을 모르는 기숙사형은 성별 전용 줄을 따로 두지 않는다');
   assert.ok(asked.every((q) => !HOUSING.some((h) => h.q === q)), '기숙사형 추천은 DORM_SEEDS를 써서 청년 매입임대 주택군을 전혀 조회하지 않는다');
   assert.equal(new Set(asked).size, asked.length, 'DORM seed가 중복 조회되지 않고 재사용되어야 한다');
 
@@ -481,21 +502,26 @@ if (mode === 'seed') {
   const hFemale = (await recommend('고려대', T0 + 91 * MIN, '여성')).split('\n\n');
   assert.match(hFemale[2], /^2위 성북종암동\(해밀하우스\)\(여성전용\) \| 대중교통 17분/, '일반 HOUSING 여성 선택 시 여성전용이 Top 3에 직접 포함된다');
 
-  // 성별 전용 주택군만 성공한 경우(top.length === 0) 빈 순위 헤더 없이 깔끔하게 출력
+  // 성별 전용 주택군만 조회에 성공한 경우: 공용 주택군은 출발지 좌표를 어긋나게 만들어 모두 탈락시킨다
   expectedDest = '성별전용테스트';
   toolText = ({ origin }) => {
-    const p = DORM_HOUSING.find((h) => h.q === origin);
+    const p = [...DORM_HOUSING, ...HOUSING].find((h) => h.q === origin);
     if (!p) return 'Origin location not found.';
-    // seed(연지동 주함해븐타워)는 ep만 주고 출발지 좌표를 어긋나게 만들어 mixed는 모두 탈락, 여성전용/남성전용만 성공시킨다
-    const isSingle = p.sex === '여성전용' || p.sex === '남성전용';
-    const spLat = isSingle ? p.lat : p.lat + 0.05;
-    return `대중교통 길찾기 결과입니다.\n- 출발지: ${origin}\n- 도착지: 성별전용테스트\n- 총 거리: 1.0km\n- 소요시간: ${p.sex === '여성전용' ? '1분 미만' : '45초'}\n- 링크: https://m.map.kakao.com/scheme/route?sp=${spLat},${p.lng}&ep=${KU.lat},${KU.lng}`;
+    const women = p.sex === '여성전용' || Boolean(p.women);
+    const single = women || p.sex === '남성전용';
+    const spLat = single ? p.lat : p.lat + 0.05;
+    return `대중교통 길찾기 결과입니다.\n- 출발지: ${origin}\n- 도착지: 성별전용테스트\n- 총 거리: 1.0km\n- 소요시간: ${women ? '1분 미만' : '45초'}\n- 링크: https://m.map.kakao.com/scheme/route?sp=${spLat},${p.lng}&ep=${KU.lat},${KU.lng}`;
   };
+  // 기숙사형은 성별을 몰라도 성별 전용 주택군을 순위에 그대로 넣는다(같은 시간이면 호수가 많은 곳이 앞)
   const onlyGender = (await recommend('LH-SEOUL-2026-4-DORM\n성별전용테스트', T0 + 120 * MIN)).split('\n\n');
-  assert.match(onlyGender[0], /^통근 기준 주택군 추천: 성별전용테스트 기준 성별 전용 주택군만 조회됨/);
-  assert.ok(!onlyGender.some((l) => /^1위 /.test(l)), '공용 성공 결과가 없으므로 1위 줄이 없어야 한다');
-  assert.match(onlyGender[1], /^여성만 신청할 수 있는 주택군: .+1분 미만/);
-  assert.match(onlyGender[2], /^남성만 신청할 수 있는 주택군: .+45초/);
+  assert.match(onlyGender[0], /^통근 기준 주택군 추천: 성별전용테스트까지 대중교통이 빠른 순/);
+  assert.match(onlyGender[1], /^1위 동대문장안동\(케이타워\) \| 대중교통 45초.+남성전용/);
+  assert.match(onlyGender[2], /^2위 동대문휘경동\(노블\) \| 대중교통 1분 미만.+여성전용/);
+  // 청년 매입임대는 여성전용 주택군만 성공하면 빈 순위 없이 따로 적는 줄만 낸다
+  const onlyWomen = (await recommend('성별전용테스트', T0 + 120 * MIN)).split('\n\n');
+  assert.match(onlyWomen[0], /^통근 기준 주택군 추천: 성별전용테스트 기준 성별 전용 주택군만 조회됨/);
+  assert.ok(!onlyWomen.some((l) => /^1위 /.test(l)), '공용 주택군이 모두 실패하면 1위 줄이 없어야 한다');
+  assert.match(onlyWomen[1], /^여성만 신청할 수 있는 주택군: .+1분 미만/);
 
   // 첫 줄이 유효 공고 식별자가 아닌 대문자(KAIST\n서울캠퍼스)는 잘라내지 않고 그대로 목적지로 보낸다
   expectedDest = 'KAIST 서울캠퍼스';
@@ -510,7 +536,7 @@ if (mode === 'seed') {
   expectedDest = '고려대';
   assert.match((await recommend('LH-SEOUL-2026-4\n고려대', T0 + 91 * MIN)).split('\n\n')[1], /^1위 동대문제기동\(케이유글로벌하우스\)/);
 
-  // 도착지를 못 찾거나 경로 없음(SEEDS[1] 재시도 없음) 또는 서버 다운
+  // 도착지를 못 찾음(SEEDS[1] 재시도 없음), 경로 없음(SEEDS[1]로 한 번 더), 서버 다운
   expectedDest = null;
   toolText = 'Destination location not found.';
   upstream = [];
@@ -520,7 +546,7 @@ if (mode === 'seed') {
   toolText = '경로가 없습니다';
   upstream = [];
   assert.equal(await recommend('제주도', T0), "통근 기준 주택군 추천 실패: 카카오맵에서 '제주도'까지 가는 대중교통 경로를 찾지 못했습니다.");
-  assert.equal(upstream.length, 1, '경로가 없습니다 응답에는 SEEDS[1]을 불필요하게 재시도하면 안 된다');
+  assert.equal(upstream.length, 2, '경로 없음은 출발지 탓일 수 있으므로 1km 넘게 떨어진 SEEDS[1]로 한 번 더 확인한다');
 
   upstreamStatus = 503;
   assert.equal(await recommend('고려대', T0), '통근 기준 주택군 추천 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.');

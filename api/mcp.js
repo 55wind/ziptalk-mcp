@@ -3,7 +3,8 @@
 // 길찾기, 일정 등록, 주택군 추천은 카카오 PlayMCP 게이트웨이(playmcp.kakao.com)의 도구를 대신 부른다. PlayMCP 액세스 토큰이 12시간마다
 // 만료되므로 이 서버가 토큰을 갱신해 가며 부른다. 공고 상태와 목록은 공공데이터포털의 LH 분양임대공고문 조회 API(apis.data.go.kr)와
 // SH 청년안심주택 공급계획(api.odcloud.kr)을 고정된 조건으로 부른다. 사용자가 적은 값 가운데 밖으로 나가는 것은 장소 이름 두 개뿐이고 PlayMCP로만 간다.
-// 토큰 저장소(Upstash Redis)에는 토큰과 잠금만 둔다. 사용자 입력을 저장하거나 기록하지 않는다.
+// 토큰 저장소(Upstash Redis)에는 토큰과 잠금만 둔다. 사용자 입력을 저장소나 로그에 남기지 않는다.
+// 길찾기 결과만 같은 장소 쌍에 한해 인스턴스 메모리에 10분(최대 200건) 둔다.
 // 밖의 서버가 실패해도 오류 대신 "조회 실패", "등록 실패" 문장을 돌려주어 Builder 흐름이 멈추지 않게 한다.
 // 환경 변수: KV_REST_API_URL, KV_REST_API_TOKEN (Upstash Redis REST), DATA_GO_KR_KEY (공공데이터포털 인증키).
 // MCP_API_KEY를 두면 x-api-key 헤더를 검사한다.
@@ -115,25 +116,27 @@ async function refresh(token) {
   });
   if (!res.ok) throw new Error(`refresh ${res.status}`);
   const r = await res.json();
-  return { access: r.access_token, refresh: r.refresh_token ?? token.refresh, expiresAt: Date.now() + r.expires_in * 1000 };
+  return { access: r.access_token, refresh: r.refresh_token ?? token.refresh, expiresAt: Date.now() + r.expires_in * 1000, refreshedAt: Date.now() };
 }
 
 // 만료 30분 전부터 갱신한다. 두 요청이 같은 갱신 토큰을 동시에 쓰면 하나가 무효가 되므로 잠금을 건다.
+// 게이트웨이가 지금 토큰을 거절했으면(failedAccess) 만료 전이라도 갱신하되, 갱신 토큰을 돌릴 때마다 잃을 위험이 있으므로
+// 마지막 갱신에서 10분이 지났을 때만 한다.
+const FORCE_COOLDOWN = 10 * 60000;
 export async function accessToken(failedAccess = null) {
-  for (let attempt = 0; attempt < 10; attempt++) {
+  const mustRefresh = (t) => Boolean(failedAccess && t.access === failedAccess && Date.now() - (t.refreshedAt ?? 0) > FORCE_COOLDOWN);
+  for (let attempt = 0; attempt < 6; attempt++) {
     const raw = await store.cmd('GET', KEY);
     if (!raw) throw new Error('token unavailable');
     const token = JSON.parse(raw);
-    const rejected = Boolean(failedAccess && token.access === failedAccess);
-    if (!rejected && token.expiresAt - Date.now() > 30 * 60 * 1000) return token.access;
+    if (!mustRefresh(token) && token.expiresAt - Date.now() > 30 * 60 * 1000) return token.access;
     const lockToken = randomUUID();
-    if ((await store.cmd('SET', `${KEY}:lock`, lockToken, 'NX', 'EX', '30')) === 'OK') {
+    if ((await store.cmd('SET', `${KEY}:lock`, lockToken, 'NX', 'EX', '60')) === 'OK') {
       try {
         const latestRaw = await store.cmd('GET', KEY);
         if (!latestRaw) throw new Error('token unavailable');
         const latest = JSON.parse(latestRaw);
-        const stillRejected = Boolean(failedAccess && latest.access === failedAccess);
-        if (!stillRejected && latest.expiresAt - Date.now() > 30 * 60 * 1000) return latest.access;
+        if (!mustRefresh(latest) && latest.expiresAt - Date.now() > 30 * 60 * 1000) return latest.access;
         const next = await refresh(latest);
         // 새 갱신 토큰을 저장하지 못하면 다시는 갱신할 수 없으므로 저장은 몇 번 더 시도한다.
         for (let i = 0; ; i++) {
@@ -150,26 +153,24 @@ export async function accessToken(failedAccess = null) {
         await releaseLock(`${KEY}:lock`, lockToken);
       }
     }
-    if (attempt < 9) await sleep(1500); // 다른 요청이 갱신하는 중이면 기다렸다가 다시 읽는다
+    if (attempt < 5) await sleep(1500); // 다른 요청이 갱신하는 중이면 기다렸다가 다시 읽는다
   }
   throw new Error('token unavailable');
 }
 
-// PlayMCP 게이트웨이 동시 호출 상한(최대 3건) 및 429 재시도 대기 시간 계산.
-const MAX_CONCURRENT = 3;
+// 인스턴스 하나가 PlayMCP에 동시에 보내는 요청 수 상한과 429 재시도 대기 시간. 게이트웨이 한도(한꺼번에 15번, 1초에 3번)는 429 재시도로 견딘다.
+const MAX_CONCURRENT = 6; // 추천 한 번의 경로 조회(5-6건)가 한 번에 나가도록
 let activePlaymcp = 0;
 const playmcpQueue = [];
 async function withPlaymcpLimit(fn) {
-  if (activePlaymcp >= MAX_CONCURRENT) {
-    await new Promise((resolve) => playmcpQueue.push(resolve));
-  }
-  activePlaymcp++;
+  if (activePlaymcp >= MAX_CONCURRENT) await new Promise((resolve) => playmcpQueue.push(resolve)); // 자리를 넘겨받음
+  else activePlaymcp++;
   try {
     return await fn();
   } finally {
-    activePlaymcp--;
     const next = playmcpQueue.shift();
     if (next) next();
+    else activePlaymcp--;
   }
 }
 
@@ -177,9 +178,9 @@ function retryAfterMs(res, attempt) {
   const ra = res.headers.get('retry-after');
   if (ra) {
     const secs = Number(ra);
-    if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, 10000);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, 3000);
     const dateMs = Date.parse(ra);
-    if (Number.isFinite(dateMs)) return Math.min(Math.max(0, dateMs - Date.now()), 10000);
+    if (Number.isFinite(dateMs)) return Math.min(Math.max(0, dateMs - Date.now()), 3000);
   }
   return 400 * (attempt + 1) + Math.floor(Math.random() * 200);
 }
@@ -227,10 +228,17 @@ async function postUpstream(token, body, extra) {
 let live = null;
 let opening = null;
 
-async function openSession(failedAccess = null) {
-  if (opening) return opening;
+async function openSession() {
+  if (opening) {
+    try {
+      return await opening;
+    } catch {
+      // 함께 기다린 열기가 실패했으면 한 번은 직접 연다
+    }
+    if (opening) return opening;
+  }
   const p = (async () => {
-    let token = await accessToken(failedAccess);
+    let token = await accessToken();
     const initBody = {
       jsonrpc: '2.0',
       id: 1,
@@ -241,12 +249,12 @@ async function openSession(failedAccess = null) {
     try {
       init = await postUpstream(token, initBody);
     } catch (e) {
-      if (e.status === 401 && !failedAccess) {
-        token = await accessToken(token);
-        init = await postUpstream(token, initBody);
-      } else {
-        throw e;
-      }
+      // 세션 열기에서 토큰을 거절당했을 때만 갱신한다(10분에 한 번까지). 같은 토큰이면 다시 보내도 소용없다.
+      if (e.status !== 401) throw e;
+      const next = await accessToken(token);
+      if (next === token) throw e;
+      token = next;
+      init = await postUpstream(token, initBody);
     }
     const sid = init.headers.get('mcp-session-id');
     const headers = { 'mcp-protocol-version': PROTOCOL };
@@ -275,13 +283,13 @@ async function session() {
     const t = Date.now();
     if (!cur || t < cur.at || t - cur.at > 5 * 60000) cur = await openSession();
     let res;
-    // 게이트웨이가 세션을 잊었거나(4xx) 토큰이 만료(401)되었으면 한 번 다시 연다.
+    // 게이트웨이가 세션을 잊었거나(4xx, 401 포함) 하면 같은 토큰으로 세션을 한 번 다시 연다. 토큰 갱신은 세션 열기가 거절될 때만 한다.
     try {
       res = await send(cur);
     } catch (e) {
       if (!(e.status >= 400 && e.status < 500) || e.status === 429) throw e;
       if (live === cur) live = null;
-      cur = await openSession(e.status === 401 ? cur.token : null);
+      cur = await openSession();
       res = await send(cur);
     }
     const raw = (await res.text()).trim();
@@ -386,7 +394,7 @@ export async function commute(origin, destination, now = Date.now()) {
 
 const KST = 9 * 3600000;
 const LOCAL_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:[0-5][05]:00$/;
-const CONFIRM_NEG = /(?:(?<![가-힣])안|안\s*(?:함|해|할|하|되|돼|될)|취소|말고|아니)/;
+const CONFIRM_RE = /^\s*(?:(?:네|예)\s*[,.!]?\s*)?["'“”‘’「」]?\s*일정\s*등록\s*확인\s*["'“”‘’「」]?\s*(?:이요|요|해|해요|해\s*(?:줘|줘요|주세요|주십시오)|합니다|할게요|할께요|부탁해|부탁해요|부탁합니다|부탁드립니다|부탁드려요)?\s*[.!~。]*\s*$/;
 const CAL_ERR = /^(?:[^\n]{0,40}(?:error:|오류|에러|실패|권한이 없|인증[^\n]{0,10}실패|조회할 수 없|호출[^\n]{0,10}실패))/i;
 const nextDay = (date) => new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
 
@@ -401,7 +409,7 @@ function parseKstLocalTime(isoLocal) {
 
 // 사용자가 확인 문구를 보냈을 때만 톡캘린더에 일정을 등록한다. 같은 일정은 한 번만 등록한다. 어떤 경우에도 오류를 내지 않는다.
 export async function schedule(confirm, { title, startAt, endAt } = EVENT) {
-  if (typeof confirm !== 'string' || !confirm.includes(CONFIRM) || CONFIRM_NEG.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 등록합니다.`;
+  if (typeof confirm !== 'string' || !CONFIRM_RE.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 등록합니다.`;
   const startMs = parseKstLocalTime(startAt);
   const endMs = parseKstLocalTime(endAt);
   if (typeof title !== 'string' || !title.trim() || title.length > 50 || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
@@ -512,7 +520,7 @@ export async function noticeStatus(notice, now = Date.now()) {
   const posted = day(active.PAN_NT_ST_DT ?? active.PAN_DT ?? baseRow.PAN_NT_ST_DT ?? baseRow.PAN_DT);
   const close = day(active.CLSG_DT ?? baseRow.CLSG_DT);
   const line = `LH 공고 조회: ${status}, 게시 ${posted}, 마감 ${close}, 정정공고 표시 ${corrected ? '있음' : '없음'} (${LH_SOURCE}, ${stamp(got.at)} 조회)`;
-  return corrected ? `${line}\n주의: 정정공고가 올라와 있습니다. 규칙표 v2는 ${target.posted} 공고 기준이므로 LH청약플러스에서 정정 내용을 확인하세요.` : line;
+  return corrected ? `${line}\n주의: 정정공고가 올라와 있습니다. 규칙표 ${target === DORM ? '기숙사형 v2' : 'v2'}는 ${target.posted} 공고 기준이므로 LH청약플러스에서 정정 내용을 확인하세요.` : line;
 }
 
 // 지원 범위 밖 안내 뒤에 붙일 공고 목록을 만든다. 어떤 경우에도 오류를 내지 않는다.
@@ -600,7 +608,6 @@ export async function notices(now = Date.now()) {
 const km = (a, b) => { const r = Math.PI / 180; return 6371 * Math.hypot((b.lng - a.lng) * r * Math.cos(((a.lat + b.lat) / 2) * r), (b.lat - a.lat) * r); };
 const minutes = (s) => {
   if (typeof s !== 'string') return 0;
-  if (/1\s*분\s*미만/.test(s)) return 1;
   const h = +(s.match(/(\d+)\s*시간/)?.[1] ?? 0);
   const m = +(s.match(/(\d+)\s*분/)?.[1] ?? 0);
   const total = h * 60 + m;
@@ -615,7 +622,8 @@ const NEAR = 5; // 대중교통 시간을 조회할 주택군 수
 // 도착지 좌표를 얻으려고 처음 한 번 부를 때 쓰는 주택군. 가운데에 있는 곳일수록 뒤의 후보에 다시 들 가능성이 크다.
 const seedsFor = (list) => {
   const c = { lat: list.reduce((t, h) => t + h.lat, 0) / list.length, lng: list.reduce((t, h) => t + h.lng, 0) / list.length };
-  return [...list].sort((a, b) => km(a, c) - km(b, c)).slice(0, 2);
+  const s = [...list].sort((a, b) => km(a, c) - km(b, c));
+  return [s[0], s.find((h) => km(h, s[0]) > 1) ?? s[1]];
 };
 const SEEDS = seedsFor(HOUSING);
 const DORM_SEEDS = seedsFor(DORM_HOUSING);
@@ -642,6 +650,7 @@ export async function recommend(destination, now = Date.now(), gender = undefine
   let rawDest = '';
   if (typeof destination === 'string') {
     const rawLines = destination.split(/\r?\n/);
+    if (rawLines.length > 1 && rawLines[0].trim() === 'OTHER') return '통근 기준 주택군 추천 안 함: 집톡이 점검하는 공고가 아닙니다.';
     if (rawLines.length > 1) {
       const candidate = pickNotice(rawLines[0].trim());
       if (candidate) {
@@ -680,7 +689,7 @@ export async function recommend(destination, now = Date.now(), gender = undefine
   };
   const seeds = dorm ? DORM_SEEDS : SEEDS;
   let seed = await route(seeds[0]);
-  if (!seed.ep && !isDestNotFound(seed.raw) && !isNoRoute(seed.raw)) seed = await route(seeds[1]);
+  if (!seed.ep && !isDestNotFound(seed.raw)) seed = await route(seeds[1]);
   if (!seed.ep) {
     if (isDestNotFound(seed.raw)) {
       return `통근 기준 주택군 추천 실패: 카카오맵에서 '${dest}'의 위치를 찾지 못했습니다. 역이나 학교 이름으로 다시 적어 주세요.`;
@@ -699,10 +708,13 @@ export async function recommend(destination, now = Date.now(), gender = undefine
   } else if (resolvedGender === 'F') {
     eligible = LIST.filter((h) => !isMenOnly(h));
     picks = byDistance(eligible).slice(0, NEAR);
+  } else if (dorm) {
+    // 성별을 모르면 기숙사형은 성별용도와 상관없이 가까운 곳을 조회하고 줄마다 성별용도를 적는다
+    picks = byDistance(LIST).slice(0, NEAR);
   } else {
     const open = byDistance(LIST.filter(isMixed)).slice(0, NEAR);
-    const women = byDistance(LIST.filter(isWomenOnly))[0];
-    const men = byDistance(LIST.filter(isMenOnly))[0];
+    const women = byDistance(LIST.filter(isWomenOnly))[0] ?? null;
+    const men = byDistance(LIST.filter(isMenOnly))[0] ?? null;
     const limitDist = open.length ? km(open.at(-1), seed.ep) : Infinity;
     picks = [
       ...open,
@@ -735,9 +747,11 @@ export async function recommend(destination, now = Date.now(), gender = undefine
       `${h.addr}${h.near ? ` (카카오맵에 건물이 없어 같은 길의 '${h.near}'에서 잰 시간)` : ''}${r.link ? ` | 경로 보기: ${shorten(r.link)}` : ''}`,
     ].join('\n');
   };
-  const top = resolvedGender ? ranked.slice(0, 3) : ranked.filter((r) => isMixed(r.place)).slice(0, 3);
-  const forWomen = resolvedGender ? null : (ranked.find((r) => isWomenOnly(r.place)) ?? null);
-  const forMen = resolvedGender ? null : (ranked.find((r) => isMenOnly(r.place)) ?? null);
+  // 성별을 모르는 청년 매입임대만 여성전용 주택군을 순위에 넣지 않고 따로 적는다
+  const split = !resolvedGender && !dorm;
+  const top = split ? ranked.filter((r) => isMixed(r.place)).slice(0, 3) : ranked.slice(0, 3);
+  const forWomen = split ? (ranked.find((r) => isWomenOnly(r.place)) ?? null) : null;
+  const forMen = split ? (ranked.find((r) => isMenOnly(r.place)) ?? null) : null;
   const header = top.length
     ? `통근 기준 주택군 추천: ${seed.to ?? dest}까지 대중교통이 빠른 순 (카카오맵, ${stamp(now)} 조회, 조회 시각에 따라 달라짐)`
     : `통근 기준 주택군 추천: ${seed.to ?? dest} 기준 성별 전용 주택군만 조회됨 (카카오맵, ${stamp(now)} 조회, 조회 시각에 따라 달라짐)`;
@@ -779,13 +793,14 @@ async function handle(request) {
       return ok({ tools: TOOLS });
     case 'tools/call': {
       const a = rpc.params?.arguments && typeof rpc.params.arguments === 'object' ? rpc.params.arguments : {};
-      const run = {
+      const tools = {
         [TOOLS[0].name]: () => commute(a.origin, a.destination),
         [TOOLS[1].name]: () => schedule(a.confirm),
         [TOOLS[2].name]: () => noticeStatus(a.notice),
         [TOOLS[3].name]: () => notices(),
         [TOOLS[4].name]: () => recommend(a.destination, Date.now(), a.gender),
-      }[rpc.params?.name];
+      };
+      const run = Object.hasOwn(tools, rpc.params?.name) ? tools[rpc.params.name] : undefined;
       if (!run) return fail(-32602, `Unknown tool: ${rpc.params?.name}`);
       try {
         return ok({ content: [{ type: 'text', text: await run() }] });

@@ -39,7 +39,7 @@ export function createApp() {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
   createApp().listen(port, '0.0.0.0', () => {
     console.log(`ziptalk mcp listening on ${port}`);
     notices().catch((e) => console.error(`ziptalk server: warmup failed (${String(e?.name ?? 'error').slice(0, 40)})`)); // 첫 요청이 느리지 않게 LH 공고와 SH 공급계획을 미리 받아 둔다
