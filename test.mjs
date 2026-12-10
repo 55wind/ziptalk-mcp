@@ -280,7 +280,7 @@ if (mode === 'seed') {
   const WHAT = '[집톡] 청약 신청, 2099-12-14 10:00부터 2099-12-16 16:00까지 (집톡에 연결된 카카오 계정의 톡캘린더)';
   assert.match(await schedule('일정을 등록해 줘', EVENT), /^일정 등록 안 함: "일정 등록 확인"이라고/);
   assert.match(await schedule(undefined, EVENT), /^일정 등록 안 함/);
-  for (const neg of ['일정 등록 확인 안 해', '일정 등록 확인안함', '일정 등록 확인 취소', '일정 등록 확인 말고', '아니 일정 등록 확인', '일정 등록 확인하지 마', '일정 등록 확인 하지마세요', '일정 등록 확인은 어떻게 해?', '안녕하세요 일정 등록 확인', '청약 일정 캘린더에 등록해줘']) {
+  for (const neg of ['일정 등록 확인 안 해', '일정 등록 확인안함', '일정 등록 확인 취소', '일정 등록 확인 말고', '아니 일정 등록 확인', '일정 등록 확인하지 마', '일정 등록 확인 하지마세요', '일정 등록 확인 안 하고 싶어요', '일정 등록 확인 아니고 목록', '청약 일정 캘린더에 등록해줘']) {
     assert.match(await schedule(neg, EVENT), /^일정 등록 안 함/, `부정어를 차단해야 한다: ${neg}`);
   }
   assert.match(await schedule('일정 등록 확인', { ...EVENT, startAt: '2099-12-14 10:00' }), /^일정 등록 실패: 등록할 일정의 제목이나 시각/);
@@ -305,7 +305,7 @@ if (mode === 'seed') {
   assert.deepEqual(created, [{ title: EVENT.title, time: { startAt: EVENT.startAt, endAt: EVENT.endAt } }]);
   assert.deepEqual(JSON.parse(upstream.findLast((u) => JSON.parse(u.body).params?.name === 'KakaotalkCal-GetEvent').body).params.arguments, { from: '2099-12-14', to: '2099-12-17' });
   assert.equal(await schedule('일정 등록 확인', EVENT), `이미 등록되어 있습니다: ${WHAT}`);
-  for (const ok of ['일정등록확인', '"일정 등록 확인" 부탁드립니다.', '일정 등록 확인해 주세요', '예 일정 등록 확인']) {
+  for (const ok of ['일정등록확인', '"일정 등록 확인" 부탁드립니다.', '일정 등록 확인해 주세요', '예 일정 등록 확인', '안녕하세요, 일정 등록 확인 부탁드려요', '신청 기간 안에 알림 받게 일정 등록 확인', '일정 등록 확인 안내대로 보냅니다', '일정 등록 확인. 편안하게 알림 받고 싶어요', '목록이 아니라 일정 등록 확인']) {
     assert.equal(await schedule(ok, EVENT), `이미 등록되어 있습니다: ${WHAT}`, `확인 문구로 봐야 한다: ${ok}`);
   }
   assert.equal(created.length, 1); assert.equal(mem.has('playmcp:calendar:lock'), false);

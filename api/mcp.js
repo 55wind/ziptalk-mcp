@@ -44,8 +44,8 @@ const TOOLS = [
   },
   {
     name: 'KakaotalkCal-CreateEvent',
-    description: `PlayMCP 톡캘린더의 일정 등록 도구를 불러 LH 서울 26년 4차 청년 매입임대 청약 신청 기간(${EVENT.startAt.slice(0, 16).replace('T', ' ')}부터 ${EVENT.endAt.slice(0, 16).replace('T', ' ')}까지)을 일정으로 등록한다. confirm이 확인 문구 "${CONFIRM}"일 때만 등록하고(앞의 "네"와 뒤의 "해 주세요" 같은 말은 받고, 다른 문장이 섞이면 받지 않는다), 이미 등록되어 있으면 다시 등록하지 않는다. 결과를 한 문장으로 돌려준다.`,
-    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. 다른 말 없이 "${CONFIRM}"이어야 등록한다`) }, required: ['confirm'] },
+    description: `PlayMCP 톡캘린더의 일정 등록 도구를 불러 LH 서울 26년 4차 청년 매입임대 청약 신청 기간(${EVENT.startAt.slice(0, 16).replace('T', ' ')}부터 ${EVENT.endAt.slice(0, 16).replace('T', ' ')}까지)을 일정으로 등록한다. confirm에 확인 문구 "${CONFIRM}"이 들어 있고 "안 해", "취소", "말고" 같은 거절하는 말이 없을 때만 등록하고, 이미 등록되어 있으면 다시 등록하지 않는다. 결과를 한 문장으로 돌려준다.`,
+    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. "${CONFIRM}"이 들어 있고 거절하는 말이 없어야 등록한다`) }, required: ['confirm'] },
   },
   {
     name: 'LH-GetNoticeStatus',
@@ -125,7 +125,7 @@ async function refresh(token) {
 const FORCE_COOLDOWN = 10 * 60000;
 export async function accessToken(failedAccess = null) {
   const mustRefresh = (t) => Boolean(failedAccess && t.access === failedAccess && Date.now() - (t.refreshedAt ?? 0) > FORCE_COOLDOWN);
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 10; attempt++) {
     const raw = await store.cmd('GET', KEY);
     if (!raw) throw new Error('token unavailable');
     const token = JSON.parse(raw);
@@ -153,7 +153,7 @@ export async function accessToken(failedAccess = null) {
         await releaseLock(`${KEY}:lock`, lockToken);
       }
     }
-    if (attempt < 5) await sleep(1500); // 다른 요청이 갱신하는 중이면 기다렸다가 다시 읽는다
+    if (attempt < 9) await sleep(1500); // 다른 요청이 갱신하는 중이면 기다렸다가 다시 읽는다(느린 갱신도 기다리도록 13.5초까지)
   }
   throw new Error('token unavailable');
 }
@@ -394,7 +394,10 @@ export async function commute(origin, destination, now = Date.now()) {
 
 const KST = 9 * 3600000;
 const LOCAL_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:[0-5][05]:00$/;
-const CONFIRM_RE = /^\s*(?:(?:네|예)\s*[,.!]?\s*)?["'“”‘’「」]?\s*일정\s*등록\s*확인\s*["'“”‘’「」]?\s*(?:이요|요|해|해요|해\s*(?:줘|줘요|주세요|주십시오)|합니다|할게요|할께요|부탁해|부탁해요|부탁합니다|부탁드립니다|부탁드려요)?\s*[.!~。]*\s*$/;
+// 흐름이 사용자 글을 그대로 넘기므로, 확인 문구가 들어 있고 거절하는 말('안 해', '취소', '말고', '하지 마' 등)이 없을 때만 등록한다.
+// '안녕', '안에', '안내', '편안하게', '…가 아니라'는 거절로 보지 않는다.
+const CONFIRM_HAS = /일정\s*등록\s*확인/;
+const CONFIRM_NEG = /(?:^|[^가-힣]|확인|등록)안\s*(?:함|해|할|하|되|돼|될)|하지\s*마|취소|말고|^\s*아니|아니고/;
 const CAL_ERR = /^(?:[^\n]{0,40}(?:error:|오류|에러|실패|권한이 없|인증[^\n]{0,10}실패|조회할 수 없|호출[^\n]{0,10}실패))/i;
 const nextDay = (date) => new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
 
@@ -409,7 +412,7 @@ function parseKstLocalTime(isoLocal) {
 
 // 사용자가 확인 문구를 보냈을 때만 톡캘린더에 일정을 등록한다. 같은 일정은 한 번만 등록한다. 어떤 경우에도 오류를 내지 않는다.
 export async function schedule(confirm, { title, startAt, endAt } = EVENT) {
-  if (typeof confirm !== 'string' || !CONFIRM_RE.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 등록합니다.`;
+  if (typeof confirm !== 'string' || !CONFIRM_HAS.test(confirm) || CONFIRM_NEG.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 등록합니다.`;
   const startMs = parseKstLocalTime(startAt);
   const endMs = parseKstLocalTime(endAt);
   if (typeof title !== 'string' || !title.trim() || title.length > 50 || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {

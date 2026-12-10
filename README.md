@@ -5,7 +5,7 @@
 | 도구 | 하는 일 |
 |---|---|
 | `KakaoMap-GetPublicTransitDirections(origin, destination)` | 카카오 PlayMCP의 카카오맵 대중교통 길찾기를 불러 걸리는 시간, 거리, 카카오맵 링크를 한두 줄로 돌려줍니다 |
-| `KakaotalkCal-CreateEvent(confirm)` | `confirm`이 확인 문구 "일정 등록 확인"일 때만(앞의 "네"와 뒤의 "해 주세요" 같은 말은 받고, 다른 문장이 섞이면 받지 않습니다) 카카오 PlayMCP의 톡캘린더에 청약 신청 기간(코드에 고정된 일정 하나)을 등록합니다. 이미 있으면 다시 등록하지 않습니다 |
+| `KakaotalkCal-CreateEvent(confirm)` | `confirm`에 확인 문구 "일정 등록 확인"이 들어 있고 "안 해", "취소", "말고" 같은 거절하는 말이 없을 때만 카카오 PlayMCP의 톡캘린더에 청약 신청 기간(코드에 고정된 일정 하나)을 등록합니다. 이미 있으면 다시 등록하지 않습니다 |
 | `LH-GetNoticeStatus(notice)` | 공공데이터포털의 LH 분양임대공고문 조회 API를 불러 LH 서울 26년 4차 청년 매입임대 공고나 기숙사형 청년주택 공고(`LH-SEOUL-2026-4-DORM`)의 지금 상태, 게시일, 마감일, 정정공고 표시 여부를 한두 줄로 돌려줍니다 |
 | `LH-ListOpenNotices(request)` | 같은 API로 지금 공고 중이거나 접수 중인 LH 청년 관련 공고를 다섯 건까지 공고명, 지역, 상태, 마감일, 링크로 돌려주고, 공공데이터포털의 SH 청년안심주택 공급계획에서 올해 남은 공급 예정 단지를 덧붙입니다 |
 | `LH-RecommendHousingByCommute(destination, gender)` | 이 공고의 공급주택목록에 있는 주택군 60곳 가운데 도착지와 가까운 곳의 대중교통 시간을 카카오 PlayMCP의 카카오맵으로 조회해, 빠른 순으로 세 곳을 공급 호수, 전용면적, 월임대료, 경로 링크와 함께 돌려줍니다. destination 첫 줄에 `LH-SEOUL-2026-4-DORM`을 적고 다음 줄에 장소를 적으면 기숙사형 청년주택 주택군 14곳에서 고르고 성별용도를 함께 적습니다. `gender`(또는 destination 마지막 줄)에 "남성"이나 "여성"을 적으면 그 성별이 신청할 수 있는 주택군에서만 고릅니다. 첫 줄이 `OTHER`이면 조회하지 않습니다. SH 공급 예정 단지 가운데 가장 가까운 곳의 시간도 덧붙입니다 |
