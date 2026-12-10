@@ -44,8 +44,8 @@ const TOOLS = [
   },
   {
     name: 'KakaotalkCal-CreateEvent',
-    description: `PlayMCP 톡캘린더의 일정 등록 도구를 불러 LH 서울 26년 4차 청년 매입임대 청약 신청 기간(${EVENT.startAt.slice(0, 16).replace('T', ' ')}부터 ${EVENT.endAt.slice(0, 16).replace('T', ' ')}까지)을 일정으로 등록한다. confirm에 "${CONFIRM}"이 들어 있을 때만 등록하고, 이미 등록되어 있으면 다시 등록하지 않는다. 결과를 한 문장으로 돌려준다.`,
-    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. "${CONFIRM}"이 들어 있어야 등록한다`) }, required: ['confirm'] },
+    description: `PlayMCP 톡캘린더의 일정 등록 도구를 불러 LH 서울 26년 4차 청년 매입임대 청약 신청 기간(${EVENT.startAt.slice(0, 16).replace('T', ' ')}부터 ${EVENT.endAt.slice(0, 16).replace('T', ' ')}까지)을 일정으로 등록한다. confirm이 확인 문구 "${CONFIRM}"일 때만 등록하고(앞의 "네"와 뒤의 "해 주세요" 같은 말은 받고, 다른 문장이 섞이면 받지 않는다), 이미 등록되어 있으면 다시 등록하지 않는다. 결과를 한 문장으로 돌려준다.`,
+    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. 다른 말 없이 "${CONFIRM}"이어야 등록한다`) }, required: ['confirm'] },
   },
   {
     name: 'LH-GetNoticeStatus',
@@ -159,7 +159,7 @@ export async function accessToken(failedAccess = null) {
 }
 
 // 인스턴스 하나가 PlayMCP에 동시에 보내는 요청 수 상한과 429 재시도 대기 시간. 게이트웨이 한도(한꺼번에 15번, 1초에 3번)는 429 재시도로 견딘다.
-const MAX_CONCURRENT = 6; // 추천 한 번의 경로 조회(5-6건)가 한 번에 나가도록
+const MAX_CONCURRENT = 7; // 추천 한 번의 길찾기(주택군 6건과 SH 단지 1건)가 한 번에 나가도록
 let activePlaymcp = 0;
 const playmcpQueue = [];
 async function withPlaymcpLimit(fn) {
@@ -736,7 +736,8 @@ export async function recommend(destination, now = Date.now(), gender = undefine
     Promise.all(picks.map((h) => (h === seed.place ? seed : route(h)))),
     sh ? route(sh, sh.site) : null,
   ]);
-  const ranked = routes.filter((r) => r.ok && r.min > 0).sort((a, b) => a.min - b.min || b.place.n - a.place.n);
+  // 시간이 같으면 청년 매입임대는 호수가 많은 곳을 앞에 둔다. 기숙사형 층별 주택군의 호수는 남녀를 합친 수라 견주지 않고 거리순 그대로 둔다.
+  const ranked = routes.filter((r) => r.ok && r.min > 0).sort((a, b) => a.min - b.min || (dorm ? 0 : b.place.n - a.place.n));
   if (!ranked.length) return `통근 기준 주택군 추천 실패: 카카오맵에서 '${dest}'까지 가는 대중교통 경로를 찾지 못했습니다.`;
   const item = (r, label) => {
     const h = r.place;

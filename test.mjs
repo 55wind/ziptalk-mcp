@@ -230,11 +230,11 @@ if (mode === 'seed') {
   assert.equal(refreshes, refBefore401 + 1, '10분 안에 갱신 토큰을 다시 돌리면 안 된다');
   rejectAccess = null;
 
-  // 동시 호출 상한(최대 6) 및 routeCache 200건 상한
+  // 동시 호출 상한(최대 7) 및 routeCache 200건 상한
   playmcpDelay = 25;
   inFlightPlaymcp = 0; maxInFlightPlaymcp = 0;
   await Promise.all(Array.from({ length: 8 }, (_, i) => commute(`출발${i}`, '목적지', C0)));
-  assert.ok(maxInFlightPlaymcp <= 6 && maxInFlightPlaymcp >= 4, `동시 호출 상한 위반: ${maxInFlightPlaymcp}`);
+  assert.ok(maxInFlightPlaymcp <= 7 && maxInFlightPlaymcp >= 4, `동시 호출 상한 위반: ${maxInFlightPlaymcp}`);
   playmcpDelay = 0;
 
   // 캐시 최대 200건 상한 확인 (201건 넣으면 첫 번째 키가 밀려난다)
@@ -421,7 +421,7 @@ if (mode === 'seed') {
   // T0 + 91 * MIN 시점의 SH 캐시는 유지 중(shCache.at = T0 + 91 * MIN)
   const shCount = shCalls.length;
 
-  // 7. 주택군 추천: 일반 HOUSING, 동점 호수 정렬, 실제 geocoded SH 건수, DORM 성별 분리 및 필터, 1분 미만/초 단위, KAIST 유지, 경로 없음 미재시도
+  // 7. 주택군 추천: 일반 HOUSING, 동점 호수 정렬(기숙사형은 거리순), 실제 geocoded SH 건수, DORM 성별 필터, 1분 미만/초 단위, KAIST 유지, 경로 없음이면 두 번째 출발점
   assert.equal(HOUSING.length, 60); assert.equal(HOUSING.reduce((t, h) => t + h.n, 0), 193); assert.equal(HOUSING.filter((h) => h.women).length, 4);
   upstream = [];
   assert.match(await recommend('미입력', T0), /^통근 기준 주택군 추천 안 함: .+주택군 60곳/); assert.equal(upstream.length, 0);
@@ -512,11 +512,11 @@ if (mode === 'seed') {
     const spLat = single ? p.lat : p.lat + 0.05;
     return `대중교통 길찾기 결과입니다.\n- 출발지: ${origin}\n- 도착지: 성별전용테스트\n- 총 거리: 1.0km\n- 소요시간: ${women ? '1분 미만' : '45초'}\n- 링크: https://m.map.kakao.com/scheme/route?sp=${spLat},${p.lng}&ep=${KU.lat},${KU.lng}`;
   };
-  // 기숙사형은 성별을 몰라도 성별 전용 주택군을 순위에 그대로 넣는다(같은 시간이면 호수가 많은 곳이 앞)
+  // 기숙사형은 성별을 몰라도 성별 전용 주택군을 순위에 그대로 넣는다(같은 시간이면 호수와 상관없이 직선거리가 가까운 곳이 앞)
   const onlyGender = (await recommend('LH-SEOUL-2026-4-DORM\n성별전용테스트', T0 + 120 * MIN)).split('\n\n');
   assert.match(onlyGender[0], /^통근 기준 주택군 추천: 성별전용테스트까지 대중교통이 빠른 순/);
-  assert.match(onlyGender[1], /^1위 동대문장안동\(케이타워\) \| 대중교통 45초.+남성전용/);
-  assert.match(onlyGender[2], /^2위 동대문휘경동\(노블\) \| 대중교통 1분 미만.+여성전용/);
+  assert.match(onlyGender[1], /^1위 동대문휘경동\(노블\) \| 대중교통 1분 미만.+\| 3호 \| 여성전용/);
+  assert.match(onlyGender[2], /^2위 동대문장안동\(케이타워\) \| 대중교통 45초.+\| 4호 \| 남성전용/);
   // 청년 매입임대는 여성전용 주택군만 성공하면 빈 순위 없이 따로 적는 줄만 낸다
   const onlyWomen = (await recommend('성별전용테스트', T0 + 120 * MIN)).split('\n\n');
   assert.match(onlyWomen[0], /^통근 기준 주택군 추천: 성별전용테스트 기준 성별 전용 주택군만 조회됨/);
