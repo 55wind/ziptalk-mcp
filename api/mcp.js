@@ -8,7 +8,7 @@
 // 사용자가 그 페이지에서 카카오 계정으로 로그인하면 본인 PlayMCP 톡캘린더 도구로 고정 일정 하나를 넣는다.
 // 토큰 저장소(Upstash Redis)에는 토큰과 잠금만 둔다. 사용자 입력을 저장소나 로그에 남기지 않는다.
 // 길찾기 결과만 같은 장소 쌍에 한해 인스턴스 메모리에 10분(최대 200건) 둔다.
-// 밖의 서버가 실패해도 오류 대신 "조회 실패", "등록 실패" 문장을 돌려주어 Builder 흐름이 멈추지 않게 한다.
+// 밖의 서버가 실패해도 오류 대신 "조회 실패" 같은 문장을 돌려주어 Builder 흐름이 멈추지 않게 한다.
 // 환경 변수: KV_REST_API_URL, KV_REST_API_TOKEN (Upstash Redis REST), DATA_GO_KR_KEY (공공데이터포털 인증키).
 // MCP_API_KEY를 두면 x-api-key 헤더를 검사한다.
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -590,8 +590,8 @@ const shUpcoming = (got, now) => {
 // ponytail: 메모리에 10분 두고, 조회가 실패하면 6시간 안의 지난 결과를 쓴다(인스턴스 하나 기준). 게시판 화면이 바뀌면 읽는 식을 고친다.
 const BOARD_TTL = 10 * 60000;
 const BOARD_STALE = 6 * 3600000;
-let boardCache = null;
-let boardInFlight = null;
+const boardCache = new Map(); // 주소 → { at, rows }
+const boardInFlight = new Map();
 const stripTags = (h) => h.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
 export function parseShBoard(html) {
   const rows = [];
@@ -604,39 +604,45 @@ export function parseShBoard(html) {
   }
   return rows;
 }
-async function shBoard(now) {
-  if (fresh(boardCache, now, BOARD_TTL)) return boardCache;
-  if (boardInFlight) return boardInFlight;
+// word를 주면 게시판의 제목 검색 결과 첫 쪽을 읽는다(조건은 코드에 고정된 낱말뿐이다).
+async function shBoard(now, word = '') {
+  const url = `${SH_BOARD}/list.do?multi_itm_seq=2${word ? `&srchTp=0&srchWord=${encodeURIComponent(word)}` : ''}`;
+  const cached = boardCache.get(url);
+  if (fresh(cached, now, BOARD_TTL)) return cached;
+  if (boardInFlight.has(url)) return boardInFlight.get(url);
   const p = (async () => {
     try {
-      const res = await fetch(`${SH_BOARD}/list.do?multi_itm_seq=2`, { headers: { 'user-agent': 'Mozilla/5.0 (ziptalk notice check)' }, signal: AbortSignal.timeout(6000) });
+      const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0 (ziptalk notice check)' }, signal: AbortSignal.timeout(6000) });
       if (!res.ok) throw new Error(`board ${res.status}`);
       const rows = parseShBoard(await res.text());
       if (!rows.length) throw new Error('board empty');
-      boardCache = { at: now, rows };
-      return boardCache;
+      const got = { at: now, rows };
+      boardCache.set(url, got);
+      return got;
     } catch (e) {
       logError('shBoard', e);
-      if (fresh(boardCache, now, BOARD_STALE)) return boardCache;
+      if (fresh(cached, now, BOARD_STALE)) return cached;
       throw e;
     }
   })();
-  boardInFlight = p;
+  boardInFlight.set(url, p);
   try {
     return await p;
   } finally {
-    if (boardInFlight === p) boardInFlight = null;
+    if (boardInFlight.get(url) === p) boardInFlight.delete(url);
   }
 }
 const boardLink = (seq) => `${SH_BOARD}/view.do?multi_itm_seq=2&seq=${seq}`;
 const dojeonState = (now) => (now < parseKstLocalTime(DOJEON.open) ? '접수 전' : now <= parseKstLocalTime(DOJEON.close) ? '접수중' : '접수마감');
-const isDojeonFix = (r) => r.seq !== DOJEON.seq && /도전숙|이음스테이/.test(r.title) && /정정|변경|연장|취소/.test(r.title);
+// 정정 공고: 이번 공고 뒤에 올라온 마곡 도전숙 글 가운데 정정, 변경, 연장, 취소를 말하는 것. 다른 회차(제목에 다른 공고일)는 뺀다.
+const isDojeonFix = (r) => r.seq !== DOJEON.seq && r.date >= DOJEON.open.slice(0, 10) && /마곡/.test(r.title) && /도전숙|이음스테이/.test(r.title)
+  && /정정|변경|연장|취소/.test(r.title) && !(/\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?\s*\)?\s*공고/.test(r.title) && !/2026\.\s*12\.\s*7/.test(r.title));
 
 // 도전숙 공고의 상태 줄. 상태는 공고문의 접수 기간과 지금 시각으로 정하고, 게시판에 정정 공고가 있는지만 본다. 어떤 경우에도 오류를 내지 않는다.
 async function dojeonStatus(now) {
   const head = `SH 공고 조회: ${dojeonState(now)}, 게시 ${DOJEON.posted}, 마감 ${DOJEON.closeText}`;
   let got;
-  try { got = await shBoard(now); } catch { return `${head}, 정정공고 확인 못 함 (공고문 일정 기준, ${SH_BOARD_SOURCE} 조회 실패. 판정에는 영향이 없습니다)`; }
+  try { got = await shBoard(now, '도전숙'); } catch { return `${head}, 정정공고 확인 못 함 (공고문 일정 기준, ${SH_BOARD_SOURCE} 조회 실패. 판정에는 영향이 없습니다)`; }
   const fix = got.rows.find(isDojeonFix);
   const line = `${head}, 정정공고 표시 ${fix ? '있음' : '없음'} (공고문 일정 기준, ${SH_BOARD_SOURCE} ${stamp(got.at)} 조회)`;
   return fix ? `${line}\n주의: '${fix.title}' 글이 올라와 있습니다. 규칙표 도전숙 v1은 ${DOJEON.posted} 공고 기준이므로 SH 인터넷청약에서 바뀐 내용을 확인하세요.` : line;

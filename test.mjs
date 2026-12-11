@@ -70,7 +70,7 @@ if (mode === 'seed') {
   let refreshes = 0, upstream = [], toolText = '', upstreamStatus = 200, calendarText = '## 조회된 일정이 없습니다.', created = [];
   let lhCalls = [], lhStatus = 200, lhBody = '', lhDelay = 0;
   let shCalls = [], shStatus = 200, shBody = { data: [] }, shDelay = 0;
-  let boardCalls = [], boardStatus = 200, boardHtml = '';
+  let boardCalls = [], boardStatus = 200, boardHtml = '', searchHtml = '';
   let throttle = 0, throttleRetryAfter = null;
   let omitSessionId = false;
   let forceUnauthorizedOnce = false;
@@ -87,7 +87,8 @@ if (mode === 'seed') {
     }
     if (String(url).includes('i-sh.co.kr')) {
       boardCalls.push(String(url));
-      return boardStatus === 200 ? new Response(boardHtml, { status: 200 }) : new Response('down', { status: boardStatus });
+      if (boardStatus !== 200) return new Response('down', { status: boardStatus });
+      return new Response(String(url).includes('srchWord=') ? searchHtml : boardHtml, { status: 200 });
     }
     if (String(url).includes('apis.data.go.kr')) {
       lhCalls.push(String(url));
@@ -332,12 +333,19 @@ if (mode === 'seed') {
     tr('300001', '청년 매입임대 입주자 모집 공고', '2026-08-01'),
     tr('314700', '[청년형] 매입임대주택(강동구) 입주자 모집 공고', '2026-12-10'),
   ].join('')}</tbody></table>`;
+  searchHtml = [
+    tr('314237', '마곡 이음스테이(도전숙) 입주자 모집 공고', '2026-12-07'),
+    tr('313001', '마곡 도전숙(2026.5.4. 공고) 예비2차 당첨자 발표 일정 변경', '2026-12-08'),
+    tr('312000', '2026년 마곡 도전숙 예비1차 당첨자 발표', '2026-11-06'),
+    tr('313500', '도봉구 도전숙 입주자 모집 공고 정정', '2026-12-09'),
+    tr('311000', '마곡 도전숙 입주자 모집 공고 정정', '2026-10-01'),
+  ].join('');
   const djT = Date.parse('2026-12-11T18:20:00+09:00');
   assert.equal(await noticeStatus(DJ, djT), 'SH 공고 조회: 접수중, 게시 2026. 12. 7., 마감 2026. 12. 18. 18:00, 정정공고 표시 없음 (공고문 일정 기준, SH 인터넷청약 공고 게시판 2026-12-11 18:20 조회)');
   assert.match(await noticeStatus(DJ, Date.parse('2026-12-18T18:01:00+09:00')), /^SH 공고 조회: 접수마감,/);
-  boardHtml += tr('314999', '[정정] 마곡 이음스테이(도전숙) 입주자 모집 공고 접수기간 연장', '2026-12-12');
+  searchHtml += tr('314999', '[정정] 마곡 이음스테이(도전숙) 입주자 모집 공고 접수기간 연장', '2026-12-12');
   assert.match(await noticeStatus(DJ, djT + 11 * MIN), /정정공고 표시 있음 .+\n주의: '\[정정\] 마곡 이음스테이\(도전숙\) 입주자 모집 공고 접수기간 연장' 글이 올라와 있습니다\./);
-  boardHtml = boardHtml.replace(tr('314999', '[정정] 마곡 이음스테이(도전숙) 입주자 모집 공고 접수기간 연장', '2026-12-12'), '');
+  assert.ok(boardCalls.some((u) => u.includes('srchWord=%EB%8F%84%EC%A0%84%EC%88%99')), '정정 공고는 제목 검색으로 본다');
 
   // in-flight deduplication for lhNotices
   lhBody = lhJson([MINE, DORM, CLOSED]);
