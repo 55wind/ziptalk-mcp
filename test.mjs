@@ -128,7 +128,7 @@ if (mode === 'seed') {
       if (rpc.params.name === 'KakaotalkCal-GetEvent') out = calendarText;
       if (rpc.params.name === 'KakaotalkCal-CreateEvent') {
         created.push(rpc.params.arguments);
-        calendarText = `## 일정\n- ${rpc.params.arguments.title}`;
+        calendarText = `${calendarText.startsWith('## 일정') ? calendarText : '## 일정'}\n- ${rpc.params.arguments.title}`;
         out = '등록 완료';
       }
       const payload = { jsonrpc: '2.0', id: rpc.id, result: { ...(isErrorResult ? { isError: true } : {}), content: [{ type: 'text', text: out }] } };
@@ -279,7 +279,7 @@ if (mode === 'seed') {
   assert.equal('mcp-session-id' in toolCallAfterOmit.headers, false, 'mcp-session-id가 없으면 헤더를 넣지 말아야 한다');
   omitSessionId = false;
 
-  // 4. 일정 등록 안내: 확인 문구(부정어 차단), 끝난 일정은 빼기, PlayMCP를 부르지 않고 본인 톡캘린더 페이지 주소만 돌려준다
+  // 4. 일정 등록: 확인 문구(부정어 차단), 끝난 일정은 빼기, 팀 톡캘린더에는 없는 것만 등록, 내 캘린더 원클릭 링크
   put(120, 'a-cal', `r${refreshes}`);
   upstream = [];
   const NOW = Date.parse('2026-12-11T18:00:00+09:00');
@@ -288,22 +288,39 @@ if (mode === 'seed') {
   for (const neg of ['일정 등록 확인 안 해', '일정 등록 확인안함', '일정 등록 확인 취소', '일정 등록 확인 말고', '아니 일정 등록 확인', '일정 등록 확인하지 마', '일정 등록 확인 하지마세요', '일정 등록 확인 안 하고 싶어요', '일정 등록 확인 아니고 목록', '청약 일정 캘린더에 등록해줘']) {
     assert.match(await schedule(neg, NOW), /^일정 등록 안 함/, `부정어를 차단해야 한다: ${neg}`);
   }
-  const LINKS = [
-    '아래 주소를 열고 카카오 계정으로 로그인하면 본인 톡캘린더에 접수 일정이 들어갑니다. PlayMCP 도구함에 톡캘린더가 담겨 있어야 하고, 같은 일정이 이미 있으면 다시 넣지 않습니다.',
+  const G = (title, a, b) => `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(title).replace('(', '%28').replace(')', '%29')}&dates=${a}/${b}`;
+  const PERSONAL = [
     '',
-    '- LH 서울 26년 4차 청년 매입임대 청약 신청(2026. 12. 14. 10:00부터 12. 16. 16:00까지): https://ziptalk-cal.vercel.app/cal?n=LH-SEOUL-2026-4',
-    '- LH 서울 26년 4차 기숙사형 청년주택 청약 신청(2026. 12. 14. 10:00부터 12. 16. 16:00까지): https://ziptalk-cal.vercel.app/cal?n=LH-SEOUL-2026-4-DORM',
-    '- SH 마곡 이음스테이(도전숙) 이메일 신청 접수(2026. 12. 18. 18:00까지): https://ziptalk-cal.vercel.app/cal?n=SH-MAGOK-2026-DOJEON',
-  ].join('\n');
-  assert.equal(await schedule('네, 일정 등록 확인!', NOW), LINKS);
+    '내 캘린더에 넣기(로그인 없이 한 번 누르면 됩니다)',
+    `- LH 서울 26년 4차 청년 매입임대 청약 신청: [구글 캘린더에 넣기](${G('[집톡] LH 서울 26년 4차 청년 매입임대 청약 신청', '20261214T010000Z', '20261216T070000Z')}) | [휴대폰이나 PC 캘린더에 넣기(.ics)](https://ziptalk-cal.vercel.app/ics?n=LH-SEOUL-2026-4)`,
+    `- LH 서울 26년 4차 기숙사형 청년주택 청약 신청: [구글 캘린더에 넣기](${G('[집톡] LH 서울 26년 4차 기숙사형 청년주택 청약 신청', '20261214T010000Z', '20261216T070000Z')}) | [휴대폰이나 PC 캘린더에 넣기(.ics)](https://ziptalk-cal.vercel.app/ics?n=LH-SEOUL-2026-4-DORM)`,
+    `- SH 마곡 이음스테이(도전숙) 이메일 신청 마감일: [구글 캘린더에 넣기](${G('[집톡] SH 마곡 이음스테이(도전숙) 이메일 신청 마감일', '20261218T000000Z', '20261218T090000Z')}) | [휴대폰이나 PC 캘린더에 넣기(.ics)](https://ziptalk-cal.vercel.app/ics?n=SH-MAGOK-2026-DOJEON)`,
+  ];
+  const W = ['[집톡] LH 서울 26년 4차 청년 매입임대 청약 신청, 2026-12-14 10:00부터 2026-12-16 16:00까지', '[집톡] LH 서울 26년 4차 기숙사형 청년주택 청약 신청, 2026-12-14 10:00부터 2026-12-16 16:00까지', '[집톡] SH 마곡 이음스테이(도전숙) 이메일 신청 마감일, 2026-12-18 09:00부터 2026-12-18 18:00까지'];
+  const HEAD = '집톡 팀 카카오 계정의 톡캘린더(PlayMCP 톡캘린더 도구)';
+  // 처음: 이미 있는 LH 일정 하나는 두고 나머지 둘만 등록한다
+  calendarText = '## 일정\n- [집톡] LH 서울 26년 4차 청년 매입임대 청약 신청';
+  assert.equal(await schedule('네, 일정 등록 확인!', NOW), [HEAD, `- 이미 등록되어 있습니다: ${W[0]}`, `- 등록했습니다: ${W[1]}`, `- 등록했습니다: ${W[2]}`, ...PERSONAL].join('\n'));
+  assert.equal(created.length, 2, '없는 일정 둘만 등록한다');
+  // 다시 보내면 셋 다 이미 있음, 등록 없음
+  const ALL = [HEAD, ...W.map((w) => `- 이미 등록되어 있습니다: ${w}`), ...PERSONAL].join('\n');
   for (const ok of ['일정등록확인', '"일정 등록 확인" 부탁드립니다.', '일정 등록 확인해 주세요', '예 일정 등록 확인', '안녕하세요, 일정 등록 확인 부탁드려요', '신청 기간 안에 알림 받게 일정 등록 확인', '일정 등록 확인 안내대로 보냅니다', '일정 등록 확인. 편안하게 알림 받고 싶어요', '목록이 아니라 일정 등록 확인']) {
-    assert.equal(await schedule(ok, NOW), LINKS, `확인 문구로 봐야 한다: ${ok}`);
+    assert.equal(await schedule(ok, NOW), ALL, `확인 문구로 봐야 한다: ${ok}`);
   }
+  assert.equal(created.length, 2, '같은 일정은 다시 등록하지 않는다');
+  // 조회가 실패하면 등록하지 않는다
+  const saved = calendarText; calendarText = '오류: 조회할 수 없습니다';
+  assert.match(await schedule('일정 등록 확인', NOW), /^집톡 팀 카카오 계정의 톡캘린더\(PlayMCP 톡캘린더 도구\)\n팀 톡캘린더 등록 실패: 톡캘린더 서버가 응답하지 않았습니다\.\n\n내 캘린더에 넣기/);
+  assert.equal(created.length, 2); calendarText = saved;
+  // 잠겨 있으면 등록하지 않는다
+  await store.cmd('SET', 'playmcp:calendar:lock', 'other', 'NX', 'EX', '30');
+  assert.match(await schedule('일정 등록 확인', NOW), /\n팀 톡캘린더 등록 중입니다/); await store.cmd('DEL', 'playmcp:calendar:lock');
   const later = await schedule('일정 등록 확인', Date.parse('2026-12-17T09:00:00+09:00'));
-  assert.equal(later.split('\n').filter((l) => l.startsWith('- ')).length, 1, 'LH 접수가 끝나면 도전숙만 남는다');
-  assert.match(later, /n=SH-MAGOK-2026-DOJEON$/);
+  assert.equal(later.split('\n').filter((l) => l.startsWith('- ')).length, 2, 'LH 접수가 끝나면 도전숙만 남는다(팀 줄 하나, 내 캘린더 줄 하나)');
+  assert.match(later, /n=SH-MAGOK-2026-DOJEON\)$/);
   assert.equal(await schedule('일정 등록 확인', Date.parse('2026-12-18T18:00:01+09:00')), '일정 등록 안 함: 집톡이 점검하는 공고의 접수 일정이 모두 끝났습니다.');
-  assert.equal(upstream.length, 0, '일정 안내는 PlayMCP를 부르지 않는다'); assert.equal(created.length, 0);
+  assert.equal(created.length, 2);
+  assert.doesNotMatch(ALL, /\]\([^)\s]*\([^)\s]*\)/, '링크 주소 안에 괄호가 남으면 마크다운 링크가 끊긴다');
 
   // 5. LH 공고 조회: 공백 정규화, 정정공고 최신 상태/마감일 우선, 규칙표 v2 경고, 동시 요청 중복 제거, 우선순위 정렬
   const row = (o) => ({ PAN_ID: '1', PAN_NM: '', CNP_CD_NM: '서울특별시', PAN_SS: '공고중', PAN_NT_ST_DT: '2026.12.03', CLSG_DT: '2026.12.16', DTL_URL: 'https://apply.lh.or.kr/x', ...o });

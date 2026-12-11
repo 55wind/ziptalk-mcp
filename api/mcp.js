@@ -1,11 +1,11 @@
-// 집톡 MCP 서버 (MCP Streamable HTTP, 상태 없음). 도구 다섯 개를 낸다: 카카오맵 길찾기, 톡캘린더 일정 등록 안내, 공고 상태 조회,
+// 집톡 MCP 서버 (MCP Streamable HTTP, 상태 없음). 도구 다섯 개를 낸다: 카카오맵 길찾기, 톡캘린더 일정 등록, 공고 상태 조회,
 // 공고 목록 조회, 통근 기준 주택군 추천(도전숙은 통근 시간).
 // 길찾기와 주택군 추천은 카카오 PlayMCP 게이트웨이(playmcp.kakao.com)의 도구를 대신 부른다. PlayMCP 액세스 토큰이 12시간마다
 // 만료되므로 이 서버가 토큰을 갱신해 가며 부른다. 공고 상태와 목록은 공공데이터포털의 LH 분양임대공고문 조회 API(apis.data.go.kr),
 // SH 청년안심주택 공급계획(api.odcloud.kr), SH 인터넷청약 공고 게시판(www.i-sh.co.kr)을 고정된 조건으로 부른다.
 // 사용자가 적은 값 가운데 밖으로 나가는 것은 장소 이름 두 개뿐이고 PlayMCP로만 간다.
-// 일정 등록은 이 서버가 하지 않는다. 사용자가 확인 문구를 보내면 본인 톡캘린더에 넣는 페이지(ziptalk-cal.vercel.app) 주소를 돌려주고,
-// 사용자가 그 페이지에서 카카오 계정으로 로그인하면 본인 PlayMCP 톡캘린더 도구로 고정 일정 하나를 넣는다.
+// 일정 등록은 사용자가 확인 문구를 보냈을 때만 PlayMCP 톡캘린더 도구로 팀 카카오 계정의 톡캘린더에 하고, 사용자 본인 캘린더에는
+// 로그인 없이 누르는 구글 캘린더 링크와 .ics 링크(ziptalk-cal.vercel.app)를 준다. 일정은 코드에 고정되어 있다.
 // 토큰 저장소(Upstash Redis)에는 토큰과 잠금만 둔다. 사용자 입력을 저장소나 로그에 남기지 않는다.
 // 길찾기 결과만 같은 장소 쌍에 한해 인스턴스 메모리에 10분(최대 200건) 둔다.
 // 밖의 서버가 실패해도 오류 대신 "조회 실패" 같은 문장을 돌려주어 Builder 흐름이 멈추지 않게 한다.
@@ -20,12 +20,13 @@ const CLIENT_ID = 'HElMUWdVoroTsrXxezeTSemg8gXzzCKWARb5MJux8gY'; // PlayMCP 연�
 const PROTOCOL = '2025-06-18';
 const KEY = 'playmcp:token';
 const CONFIRM = '일정 등록 확인';
-// 본인 톡캘린더에 넣는 페이지. 일정은 공고마다 하나로 고정되어 있고 페이지 주소의 n 값으로 고르기만 한다.
-const CAL_PAGE = 'https://ziptalk-cal.vercel.app/cal';
+// 일정은 공고마다 하나로 고정되어 있고 .ics 주소의 n 값으로 고르기만 한다.
+const ICS_PAGE = 'https://ziptalk-cal.vercel.app/ics'; // 로그인 없이 휴대폰이나 PC 캘린더에 넣는 .ics 파일
 const EVENTS = [
-  { id: 'LH-SEOUL-2026-4', label: 'LH 서울 26년 4차 청년 매입임대 청약 신청', span: '2026. 12. 14. 10:00부터 12. 16. 16:00까지', endAt: '2026-12-16T16:00:00' },
-  { id: 'LH-SEOUL-2026-4-DORM', label: 'LH 서울 26년 4차 기숙사형 청년주택 청약 신청', span: '2026. 12. 14. 10:00부터 12. 16. 16:00까지', endAt: '2026-12-16T16:00:00' },
-  { id: 'SH-MAGOK-2026-DOJEON', label: 'SH 마곡 이음스테이(도전숙) 이메일 신청 접수', span: '2026. 12. 18. 18:00까지', endAt: '2026-12-18T18:00:00' },
+  { id: 'LH-SEOUL-2026-4', title: '[집톡] LH 서울 26년 4차 청년 매입임대 청약 신청', startAt: '2026-12-14T10:00:00', endAt: '2026-12-16T16:00:00' },
+  { id: 'LH-SEOUL-2026-4-DORM', title: '[집톡] LH 서울 26년 4차 기숙사형 청년주택 청약 신청', startAt: '2026-12-14T10:00:00', endAt: '2026-12-16T16:00:00' },
+  // 톡캘린더는 시작이 지난 일정을 받지 않으므로("시작 시간은 현재 시간 이후여야 합니다") 도전숙은 접수 마감일 하루로 넣는다.
+  { id: 'SH-MAGOK-2026-DOJEON', title: '[집톡] SH 마곡 이음스테이(도전숙) 이메일 신청 마감일', startAt: '2026-12-18T09:00:00', endAt: '2026-12-18T18:00:00' },
 ];
 // 집톡이 점검하는 공고 두 건. panId는 LH청약플러스 공고 주소와 LH 공고 조회 API의 PAN_ID에 쓰이는 값이다.
 const NOTICE = { id: 'LH-SEOUL-2026-4', panId: '2015122300021160', name: '26년 4차 청년 매입임대주택', posted: '2026. 12. 3.' };
@@ -62,8 +63,8 @@ const TOOLS = [
   },
   {
     name: 'KakaotalkCal-CreateEvent',
-    description: `집톡이 점검하는 공고 세 건의 접수 일정을 사용자 본인 톡캘린더에 넣는 페이지(${CAL_PAGE}) 주소를 공고마다 돌려준다. 이 도구는 일정을 직접 등록하지 않는다. 사용자가 그 페이지에서 카카오 계정으로 로그인하면 본인 PlayMCP 톡캘린더 도구로 고정된 일정 하나가 들어간다. confirm에 확인 문구 "${CONFIRM}"이 들어 있고 "안 해", "취소", "말고" 같은 거절하는 말이 없을 때만 주소를 돌려준다.`,
-    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. "${CONFIRM}"이 들어 있고 거절하는 말이 없어야 주소를 돌려준다`) }, required: ['confirm'] },
+    description: `집톡이 점검하는 공고 세 건 가운데 접수가 끝나지 않은 공고의 접수 일정을 PlayMCP 톡캘린더 도구로 집톡 팀 카카오 계정의 톡캘린더에 등록하고(같은 일정이 있으면 다시 등록하지 않음), 사용자가 로그인 없이 본인 캘린더에 넣는 구글 캘린더 링크와 .ics 링크를 공고마다 돌려준다. confirm에 확인 문구 "${CONFIRM}"이 들어 있고 "안 해", "취소", "말고" 같은 거절하는 말이 없을 때만 등록한다.`,
+    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. "${CONFIRM}"이 들어 있고 거절하는 말이 없어야 등록한다`) }, required: ['confirm'] },
   },
   {
     name: 'LH-GetNoticeStatus',
@@ -426,17 +427,57 @@ function parseKstLocalTime(isoLocal) {
   return ms;
 }
 
-// 사용자가 확인 문구를 보냈을 때만, 본인 톡캘린더에 접수 일정을 넣는 페이지 주소를 공고마다 돌려준다.
-// 엔드포인트를 부르는 사람이 누구인지 이 서버는 알 수 없으므로 일정을 직접 넣지 않는다. 사용자가 페이지에서 카카오 계정으로 로그인하면
-// 그 사람의 PlayMCP 톡캘린더 도구로 일정이 들어간다. 이미 끝난 일정은 빼고, 어떤 경우에도 오류를 내지 않는다.
+const CAL_ERR = /^(?:[^\n]{0,40}(?:error:|오류|에러|실패|권한이 없|인증[^\n]{0,10}실패|조회할 수 없|호출[^\n]{0,10}실패))/i;
+const nextDay = (date) => new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
+const hm = (s) => s.slice(0, 16).replace('T', ' ');
+const utc = (s) => new Date(`${s}+09:00`).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+// 괄호도 인코딩해야 마크다운 링크가 끊기지 않는다.
+const gcal = (e) => `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(e.title).replace(/[()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}&dates=${utc(e.startAt)}/${utc(e.endAt)}`;
+
+// 접수가 끝나지 않은 일정을 팀 카카오 계정의 톡캘린더에 넣고 줄마다 결과를 돌려준다. 지우는 도구가 없으므로 잠그고, 한 번 조회해 없는 것만 넣는다.
+async function teamCalendar(open) {
+  const lockToken = randomUUID();
+  let locked = false;
+  try {
+    locked = (await store.cmd('SET', 'playmcp:calendar:lock', lockToken, 'NX', 'EX', '30')) === 'OK';
+    if (!locked) return ['팀 톡캘린더 등록 중입니다. 잠시 뒤에 다시 보내 주세요.'];
+    const from = open.map((e) => e.startAt.slice(0, 10)).sort()[0];
+    const to = nextDay(open.map((e) => e.endAt.slice(0, 10)).sort().at(-1)); // 30일을 넘지 않음(12. 7.~12. 19.)
+    const look = async () => {
+      const t = await playmcp('KakaotalkCal-GetEvent', { from, to });
+      if (CAL_ERR.test(t.trim())) throw new Error('calendar lookup failed'); // 조회가 실패하면 등록하지 않는다(중복 방지)
+      return t;
+    };
+    const before = await look();
+    const missing = open.filter((e) => !before.includes(e.title));
+    for (const e of missing) await playmcp(TOOLS[1].name, { title: e.title, time: { startAt: e.startAt, endAt: e.endAt } });
+    const after = missing.length ? await look() : before;
+    return open.map((e) => {
+      const what = `${e.title}, ${hm(e.startAt)}부터 ${hm(e.endAt)}까지`;
+      if (!missing.includes(e)) return `- 이미 등록되어 있습니다: ${what}`;
+      return after.includes(e.title) ? `- 등록했습니다: ${what}` : `- 등록 실패(톡캘린더가 일정을 받지 않음): ${what}`;
+    });
+  } catch (e) {
+    logError('schedule', e);
+    return ['팀 톡캘린더 등록 실패: 톡캘린더 서버가 응답하지 않았습니다.'];
+  } finally {
+    if (locked) await releaseLock('playmcp:calendar:lock', lockToken);
+  }
+}
+
+// 사용자가 확인 문구를 보냈을 때만 등록한다. 엔드포인트를 부르는 사람이 누구인지 이 서버는 알 수 없으므로
+// PlayMCP 톡캘린더 도구로는 팀 카카오 계정의 톡캘린더에 넣고, 사용자 본인 캘린더에는 로그인 없이 누르는 링크를 준다.
+// 이미 끝난 일정은 빼고, 어떤 경우에도 오류를 내지 않는다.
 export async function schedule(confirm, now = Date.now()) {
-  if (typeof confirm !== 'string' || !CONFIRM_HAS.test(confirm) || CONFIRM_NEG.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 내 톡캘린더에 넣는 주소를 알려 드립니다.`;
+  if (typeof confirm !== 'string' || !CONFIRM_HAS.test(confirm) || CONFIRM_NEG.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 등록합니다.`;
   const open = EVENTS.filter((e) => parseKstLocalTime(e.endAt) > now);
   if (!open.length) return '일정 등록 안 함: 집톡이 점검하는 공고의 접수 일정이 모두 끝났습니다.';
   return [
-    '아래 주소를 열고 카카오 계정으로 로그인하면 본인 톡캘린더에 접수 일정이 들어갑니다. PlayMCP 도구함에 톡캘린더가 담겨 있어야 하고, 같은 일정이 이미 있으면 다시 넣지 않습니다.',
+    '집톡 팀 카카오 계정의 톡캘린더(PlayMCP 톡캘린더 도구)',
+    ...(await teamCalendar(open)),
     '',
-    ...open.map((e) => `- ${e.label}(${e.span}): ${CAL_PAGE}?n=${e.id}`),
+    '내 캘린더에 넣기(로그인 없이 한 번 누르면 됩니다)',
+    ...open.map((e) => `- ${e.title.replace('[집톡] ', '')}: [구글 캘린더에 넣기](${gcal(e)}) | [휴대폰이나 PC 캘린더에 넣기(.ics)](${ICS_PAGE}?n=${e.id})`),
   ].join('\n');
 }
 
