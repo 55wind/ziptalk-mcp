@@ -70,6 +70,7 @@ if (mode === 'seed') {
   let refreshes = 0, upstream = [], toolText = '', upstreamStatus = 200, calendarText = '## 조회된 일정이 없습니다.', created = [];
   let lhCalls = [], lhStatus = 200, lhBody = '', lhDelay = 0;
   let shCalls = [], shStatus = 200, shBody = { data: [] }, shDelay = 0;
+  let boardCalls = [], boardStatus = 200, boardHtml = '';
   let throttle = 0, throttleRetryAfter = null;
   let omitSessionId = false;
   let forceUnauthorizedOnce = false;
@@ -83,6 +84,10 @@ if (mode === 'seed') {
       shCalls.push(String(url));
       if (shDelay) await new Promise((r) => setTimeout(r, shDelay));
       return shStatus === 200 ? reply(shBody) : new Response('down', { status: shStatus });
+    }
+    if (String(url).includes('i-sh.co.kr')) {
+      boardCalls.push(String(url));
+      return boardStatus === 200 ? new Response(boardHtml, { status: 200 }) : new Response('down', { status: boardStatus });
     }
     if (String(url).includes('apis.data.go.kr')) {
       lhCalls.push(String(url));
@@ -273,42 +278,31 @@ if (mode === 'seed') {
   assert.equal('mcp-session-id' in toolCallAfterOmit.headers, false, 'mcp-session-id가 없으면 헤더를 넣지 말아야 한다');
   omitSessionId = false;
 
-  // 4. 일정 등록: 확인 문구(부정어 차단), 유효한 날짜 검증, 한국어 GetEvent 오류 감지, UUID 잠금
+  // 4. 일정 등록 안내: 확인 문구(부정어 차단), 끝난 일정은 빼기, PlayMCP를 부르지 않고 본인 톡캘린더 페이지 주소만 돌려준다
   put(120, 'a-cal', `r${refreshes}`);
   upstream = [];
-  const EVENT = { title: '[집톡] 청약 신청', startAt: '2099-12-14T10:00:00', endAt: '2099-12-16T16:00:00' };
-  const WHAT = '[집톡] 청약 신청, 2099-12-14 10:00부터 2099-12-16 16:00까지 (집톡에 연결된 카카오 계정의 톡캘린더)';
-  assert.match(await schedule('일정을 등록해 줘', EVENT), /^일정 등록 안 함: "일정 등록 확인"이라고/);
-  assert.match(await schedule(undefined, EVENT), /^일정 등록 안 함/);
+  const NOW = Date.parse('2026-12-11T18:00:00+09:00');
+  assert.match(await schedule('일정을 등록해 줘', NOW), /^일정 등록 안 함: "일정 등록 확인"이라고/);
+  assert.match(await schedule(undefined, NOW), /^일정 등록 안 함/);
   for (const neg of ['일정 등록 확인 안 해', '일정 등록 확인안함', '일정 등록 확인 취소', '일정 등록 확인 말고', '아니 일정 등록 확인', '일정 등록 확인하지 마', '일정 등록 확인 하지마세요', '일정 등록 확인 안 하고 싶어요', '일정 등록 확인 아니고 목록', '청약 일정 캘린더에 등록해줘']) {
-    assert.match(await schedule(neg, EVENT), /^일정 등록 안 함/, `부정어를 차단해야 한다: ${neg}`);
+    assert.match(await schedule(neg, NOW), /^일정 등록 안 함/, `부정어를 차단해야 한다: ${neg}`);
   }
-  assert.match(await schedule('일정 등록 확인', { ...EVENT, startAt: '2099-12-14 10:00' }), /^일정 등록 실패: 등록할 일정의 제목이나 시각/);
-  assert.match(await schedule('일정 등록 확인', { ...EVENT, startAt: '2099-02-30T10:00:00' }), /^일정 등록 실패: 등록할 일정의 제목이나 시각/);
-  assert.match(await schedule('일정 등록 확인', { ...EVENT, startAt: '2099-13-01T10:00:00' }), /^일정 등록 실패: 등록할 일정의 제목이나 시각/);
-  assert.match(await schedule('일정 등록 확인', { ...EVENT, startAt: '2099-12-16T16:00:00', endAt: '2099-12-14T10:00:00' }), /^일정 등록 실패: 등록할 일정의 제목이나 시각/);
-  assert.match(await schedule('일정 등록 확인', { ...EVENT, startAt: '2020-01-01T10:00:00', endAt: '2020-01-02T10:00:00' }), /^일정 등록 안 함: 이미 끝난 일정/);
-  assert.equal(upstream.length, 0); assert.equal(created.length, 0);
-  calendarText = 'MCP tool error: boom';
-  assert.equal(await schedule('일정 등록 확인', EVENT), '일정 등록 실패: 톡캘린더 서버가 응답하지 않았습니다.'); assert.equal(created.length, 0);
-  calendarText = '오류: 일정을 조회할 수 없습니다.';
-  assert.equal(await schedule('일정 등록 확인', EVENT), '일정 등록 실패: 톡캘린더 서버가 응답하지 않았습니다.'); assert.equal(created.length, 0);
-  calendarText = '일정 조회에 실패했습니다.';
-  assert.equal(await schedule('일정 등록 확인', EVENT), '일정 등록 실패: 톡캘린더 서버가 응답하지 않았습니다.'); assert.equal(created.length, 0);
-  calendarText = '## 조회된 일정이 없습니다.';
-  mem.set('playmcp:calendar:lock', '1');
-  assert.match(await schedule('일정 등록 확인', EVENT), /^일정 등록 중입니다/); assert.equal(created.length, 0);
-  mem.delete('playmcp:calendar:lock');
-  lockValues = [];
-  assert.equal(await schedule('네, 일정 등록 확인!', EVENT), `등록했습니다: ${WHAT}`);
-  assert.match(lockValues[0], /^[0-9a-f-]{36}$/i);
-  assert.deepEqual(created, [{ title: EVENT.title, time: { startAt: EVENT.startAt, endAt: EVENT.endAt } }]);
-  assert.deepEqual(JSON.parse(upstream.findLast((u) => JSON.parse(u.body).params?.name === 'KakaotalkCal-GetEvent').body).params.arguments, { from: '2099-12-14', to: '2099-12-17' });
-  assert.equal(await schedule('일정 등록 확인', EVENT), `이미 등록되어 있습니다: ${WHAT}`);
+  const LINKS = [
+    '아래 주소를 열고 카카오 계정으로 로그인하면 본인 톡캘린더에 접수 일정이 들어갑니다. PlayMCP 도구함에 톡캘린더가 담겨 있어야 하고, 같은 일정이 이미 있으면 다시 넣지 않습니다.',
+    '',
+    '- LH 서울 26년 4차 청년 매입임대 청약 신청(2026. 12. 14. 10:00부터 12. 16. 16:00까지): https://ziptalk-cal.vercel.app/cal?n=LH-SEOUL-2026-4',
+    '- LH 서울 26년 4차 기숙사형 청년주택 청약 신청(2026. 12. 14. 10:00부터 12. 16. 16:00까지): https://ziptalk-cal.vercel.app/cal?n=LH-SEOUL-2026-4-DORM',
+    '- SH 마곡 이음스테이(도전숙) 이메일 신청 접수(2026. 12. 18. 18:00까지): https://ziptalk-cal.vercel.app/cal?n=SH-MAGOK-2026-DOJEON',
+  ].join('\n');
+  assert.equal(await schedule('네, 일정 등록 확인!', NOW), LINKS);
   for (const ok of ['일정등록확인', '"일정 등록 확인" 부탁드립니다.', '일정 등록 확인해 주세요', '예 일정 등록 확인', '안녕하세요, 일정 등록 확인 부탁드려요', '신청 기간 안에 알림 받게 일정 등록 확인', '일정 등록 확인 안내대로 보냅니다', '일정 등록 확인. 편안하게 알림 받고 싶어요', '목록이 아니라 일정 등록 확인']) {
-    assert.equal(await schedule(ok, EVENT), `이미 등록되어 있습니다: ${WHAT}`, `확인 문구로 봐야 한다: ${ok}`);
+    assert.equal(await schedule(ok, NOW), LINKS, `확인 문구로 봐야 한다: ${ok}`);
   }
-  assert.equal(created.length, 1); assert.equal(mem.has('playmcp:calendar:lock'), false);
+  const later = await schedule('일정 등록 확인', Date.parse('2026-12-17T09:00:00+09:00'));
+  assert.equal(later.split('\n').filter((l) => l.startsWith('- ')).length, 1, 'LH 접수가 끝나면 도전숙만 남는다');
+  assert.match(later, /n=SH-MAGOK-2026-DOJEON$/);
+  assert.equal(await schedule('일정 등록 확인', Date.parse('2026-12-18T18:00:01+09:00')), '일정 등록 안 함: 집톡이 점검하는 공고의 접수 일정이 모두 끝났습니다.');
+  assert.equal(upstream.length, 0, '일정 안내는 PlayMCP를 부르지 않는다'); assert.equal(created.length, 0);
 
   // 5. LH 공고 조회: 공백 정규화, 정정공고 최신 상태/마감일 우선, 규칙표 v2 경고, 동시 요청 중복 제거, 우선순위 정렬
   const row = (o) => ({ PAN_ID: '1', PAN_NM: '', CNP_CD_NM: '서울특별시', PAN_SS: '공고중', PAN_NT_ST_DT: '2026.12.03', CLSG_DT: '2026.12.16', DTL_URL: 'https://apply.lh.or.kr/x', ...o });
@@ -323,6 +317,27 @@ if (mode === 'seed') {
   process.env.DATA_GO_KR_KEY = 'k+y/=';
   assert.equal(await noticeStatus('SH-2026-2', T0), '공고 조회 안 함: 집톡이 점검하는 공고가 아닙니다.');
   assert.match(await noticeStatus(undefined, T0), /^공고 조회 안 함/); assert.equal(lhCalls.length, 0);
+  // 도전숙: 상태는 공고문 일정과 시각으로, 정정 여부는 SH 게시판으로. 게시판이 실패해도 상태 줄은 나온다
+  const DJ = 'SH-MAGOK-2026-DOJEON';
+  boardStatus = 503;
+  assert.equal(await noticeStatus(`공고: ${DJ}`, T0), 'SH 공고 조회: 접수중, 게시 2026. 12. 7., 마감 2026. 12. 18. 18:00, 정정공고 확인 못 함 (공고문 일정 기준, SH 인터넷청약 공고 게시판 조회 실패. 판정에는 영향이 없습니다)');
+  assert.equal(lhCalls.length, 0, '도전숙은 LH API를 부르지 않는다');
+  boardStatus = 200;
+  const tr = (seq, title, date) => `<tr><td>1</td><td class="txtL"><a href="#" onclick="getDetailView('${seq}'); return false;"><span class="new">NEW</span> ${title}</a></td><td>부서</td><td>${date}</td><td>10</td></tr>`;
+  boardHtml = `<table><thead><tr><th>번호</th><th>제목</th></tr></thead><tbody>${[
+    tr('314829', '2026년 1차 청년안심주택(2026. 3. 31. 공고) 예비3차 당첨자 발표', '2026-12-11'),
+    tr('314336', '[청년형] 특화형 매입임대주택(금천구) 입주자 모집 공고(운영기관 : 사단법인 가치있는누림)', '2026-12-04'),
+    tr('314237', '마곡 이음스테이(도전숙) 입주자 모집 공고', '2026-12-07'),
+    tr('314420', '행복주택 계약결과 알림', '2026-12-04'),
+    tr('300001', '청년 매입임대 입주자 모집 공고', '2026-08-01'),
+    tr('314700', '[청년형] 매입임대주택(강동구) 입주자 모집 공고', '2026-12-10'),
+  ].join('')}</tbody></table>`;
+  const djT = Date.parse('2026-12-11T18:20:00+09:00');
+  assert.equal(await noticeStatus(DJ, djT), 'SH 공고 조회: 접수중, 게시 2026. 12. 7., 마감 2026. 12. 18. 18:00, 정정공고 표시 없음 (공고문 일정 기준, SH 인터넷청약 공고 게시판 2026-12-11 18:20 조회)');
+  assert.match(await noticeStatus(DJ, Date.parse('2026-12-18T18:01:00+09:00')), /^SH 공고 조회: 접수마감,/);
+  boardHtml += tr('314999', '[정정] 마곡 이음스테이(도전숙) 입주자 모집 공고 접수기간 연장', '2026-12-12');
+  assert.match(await noticeStatus(DJ, djT + 11 * MIN), /정정공고 표시 있음 .+\n주의: '\[정정\] 마곡 이음스테이\(도전숙\) 입주자 모집 공고 접수기간 연장' 글이 올라와 있습니다\./);
+  boardHtml = boardHtml.replace(tr('314999', '[정정] 마곡 이음스테이(도전숙) 입주자 모집 공고 접수기간 연장', '2026-12-12'), '');
 
   // in-flight deduplication for lhNotices
   lhBody = lhJson([MINE, DORM, CLOSED]);
@@ -395,7 +410,9 @@ if (mode === 'seed') {
   // 6. SH 공급계획: 동시 요청 중복 제거, 24시간 stale 상한
   lhBody = lhJson([MINE]);
   shStatus = 503;
-  assert.match(await notices(T0 + 90 * MIN), /^지금 공고 중인 LH 청년 관련 공고 1건 [\s\S]+\n\nSH 청년안심주택 공급계획은 지금 조회하지 못했습니다\.$/);
+  boardStatus = 503;
+  assert.match(await notices(T0 + 90 * MIN + 7 * 3600000), /^지금 공고 중인 LH 청년 관련 공고 1건 [\s\S]+\n\nSH 청년 관련 모집 공고 \(SH 인터넷청약 공고 게시판 조회 실패, 집톡 점검 공고만 표시\)\n- 마곡 이음스테이\(도전숙\) 입주자 모집 공고 \| [^\n]+ \| 집톡 점검 대상\n  https:\/\/www\.i-sh\.co\.kr\/[^\n]+seq=314237\n\nSH 청년안심주택 공급계획은 지금 조회하지 못했습니다\.\n\nSH 모집공고는 /);
+  boardStatus = 200;
   shStatus = 200;
   const sh = (site, units, month) => ({ 단지명: site, 소재지: site.split(' ')[0], 공급호수: units, '공급(예정)월': month });
   shBody = { data: [sh('광진구 구의동 683', 85, 3), sh('성북구 석관동 173-1', 62, 12), sh('서초구 서초동 1676-4', 63, 12)] };
@@ -406,17 +423,23 @@ if (mode === 'seed') {
   assert.equal(shCalls.length, shCallsBeforeDedup + 1, '동시 SH 조회는 1회만 호출되어야 한다');
   assert.equal(n1, n2);
   assert.equal(n1.split('\n\n').slice(1).join('\n\n'), [
+    'SH 청년 관련 모집 공고 (SH 인터넷청약 공고 게시판, 2026-12-09 04:46 조회)',
+    '- 마곡 이음스테이(도전숙) 입주자 모집 공고 | 게시 2026. 12. 7. | 접수중, 마감 2026. 12. 18. 18:00 | 집톡 점검 대상',
+    '  https://www.i-sh.co.kr/app/lay2/program/S48T1581C563/www/brd/m_247/view.do?multi_itm_seq=2&seq=314237',
+    '- [청년형] 매입임대주택(강동구) 입주자 모집 공고 | 게시 2026. 12. 10. | 접수 기간은 공고문에서 확인',
+    '  https://www.i-sh.co.kr/app/lay2/program/S48T1581C563/www/brd/m_247/view.do?multi_itm_seq=2&seq=314700',
+    '',
     'SH 청년안심주택 공급 예정 단지 2곳 (서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털, 2026-12-09 04:46 조회)',
     '- 12월 | 성북구 석관동 173-1 | 62호',
     '- 12월 | 서초구 서초동 1676-4 | 63호',
     '',
-    '모집공고는 청년안심주택 누리집(https://soco.seoul.go.kr/youth/main/main.do)에서 확인해 주세요. 집톡은 SH 공고를 점검하지 않습니다.',
+    'SH 모집공고는 SH 인터넷청약(https://www.i-sh.co.kr)과 청년안심주택 누리집(https://soco.seoul.go.kr/youth/main/main.do)에서 확인해 주세요. 집톡이 점검하는 SH 공고는 마곡 이음스테이(도전숙) 한 건입니다.',
   ].join('\n'));
   assert.deepEqual(Object.fromEntries(new URL(shCalls.at(-1)).searchParams), { page: '1', perPage: '100', returnType: 'JSON', serviceKey: 'k+y/=' });
   shStatus = 503; // 24시간 안에는 조회가 실패해도 지난 결과를 쓴다
   assert.match(await notices(T0 + 200 * MIN), /공급 예정 단지 2곳 .+04:46 조회/);
   // 24시간이 지나면 stale SH 캐시를 쓰지 않고 실패 안내를 돌려준다
-  assert.match(await notices(T0 + 91 * MIN + 25 * 3600000), /SH 청년안심주택 공급계획은 지금 조회하지 못했습니다\.$/);
+  assert.match(await notices(T0 + 91 * MIN + 25 * 3600000), /SH 청년안심주택 공급계획은 지금 조회하지 못했습니다\.\n\nSH 모집공고는 /);
   shStatus = 200;
   // T0 + 91 * MIN 시점의 SH 캐시는 유지 중(shCache.at = T0 + 91 * MIN)
   const shCount = shCalls.length;
@@ -551,7 +574,18 @@ if (mode === 'seed') {
   upstreamStatus = 503;
   assert.equal(await recommend('고려대', T0), '통근 기준 주택군 추천 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.');
   upstreamStatus = 200; toolText = '';
-  assert.doesNotMatch(await notices(Date.parse('2027-01-05T10:00:00+09:00')), /SH/); // 해가 바뀌면 지난 계획은 붙이지 않는다
+  assert.doesNotMatch(await notices(Date.parse('2027-01-05T10:00:00+09:00')), /공급 예정 단지|도전숙\) 입주자 모집 공고 \|/); // 해가 바뀌면 지난 계획은 붙이지 않고, 접수가 끝난 도전숙도 뺀다
+
+  // 7-2. 도전숙: 주택군 추천 대신 그 건물에서 통근할 곳까지의 시간
+  assert.equal(await recommend('SH-MAGOK-2026-DOJEON\n미입력', T0), '통근 시간 조회 안 함: 통근하거나 통학할 곳을 학교, 직장, 역 이름으로 적으면 마곡 이음스테이(도전숙)에서 걸리는 대중교통 시간을 알려 드립니다.');
+  toolText = ({ origin }) => `대중교통 길찾기 결과입니다.\n- 출발지: 마곡도전숙아파트\n- 도착지: 마곡나루역 9호선\n- 총 거리: 1.9km\n- 소요시간: 12분\n- 상세 경로는 [카카오맵](https://m.map.kakao.com/scheme/route?sn=a&en=b&sp=${origin === '마곡 이음스테이' ? '37.5672098927036,126.838848679255' : '37.6,127.0'}&ep=37.5667126094974,126.827420928424&by=PUBLICTRANSIT)을 통해 확인하세요.`;
+  assert.equal(await recommend('SH-MAGOK-2026-DOJEON\n마곡나루역\n여성', T0), [
+    '통근 시간: 마곡 이음스테이(도전숙) → 마곡나루역 9호선: 대중교통 12분, 1.9km (카카오맵, 2026-12-09 03:15 조회, 조회 시각에 따라 달라짐)',
+    '서울특별시 강서구 마곡동로8길 33(9호선 양천향교역 8번 출구 도보 5분) | 경로 보기: https://m.map.kakao.com/scheme/route?sn=a&en=b&sp=37.567209,126.838848&ep=37.566712,126.827420&by=PUBLICTRANSIT',
+  ].join('\n\n'));
+  toolText = 'Destination location not found.';
+  assert.equal(await recommend('SH-MAGOK-2026-DOJEON\n없는곳2', T0), "통근 시간 조회 실패: 카카오맵에서 '없는곳2'의 위치를 찾지 못했습니다. 역이나 학교 이름으로 다시 적어 주세요.");
+  toolText = '';
 
   // 8. 요청 처리 (timingSafeEqual, -32603 예외 안전 처리, 도구 스키마 하위 호환성)
   const call = (rpc, key = 'local-test-key') => POST(new Request('http://x/mcp', {

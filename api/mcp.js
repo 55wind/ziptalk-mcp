@@ -1,8 +1,11 @@
-// 집톡 MCP 서버 (MCP Streamable HTTP, 상태 없음). 도구 다섯 개를 낸다: 카카오맵 길찾기, 톡캘린더 일정 등록, LH 공고 상태 조회,
-// 공고 목록 조회, 통근 기준 주택군 추천.
-// 길찾기, 일정 등록, 주택군 추천은 카카오 PlayMCP 게이트웨이(playmcp.kakao.com)의 도구를 대신 부른다. PlayMCP 액세스 토큰이 12시간마다
-// 만료되므로 이 서버가 토큰을 갱신해 가며 부른다. 공고 상태와 목록은 공공데이터포털의 LH 분양임대공고문 조회 API(apis.data.go.kr)와
-// SH 청년안심주택 공급계획(api.odcloud.kr)을 고정된 조건으로 부른다. 사용자가 적은 값 가운데 밖으로 나가는 것은 장소 이름 두 개뿐이고 PlayMCP로만 간다.
+// 집톡 MCP 서버 (MCP Streamable HTTP, 상태 없음). 도구 다섯 개를 낸다: 카카오맵 길찾기, 톡캘린더 일정 등록 안내, 공고 상태 조회,
+// 공고 목록 조회, 통근 기준 주택군 추천(도전숙은 통근 시간).
+// 길찾기와 주택군 추천은 카카오 PlayMCP 게이트웨이(playmcp.kakao.com)의 도구를 대신 부른다. PlayMCP 액세스 토큰이 12시간마다
+// 만료되므로 이 서버가 토큰을 갱신해 가며 부른다. 공고 상태와 목록은 공공데이터포털의 LH 분양임대공고문 조회 API(apis.data.go.kr),
+// SH 청년안심주택 공급계획(api.odcloud.kr), SH 인터넷청약 공고 게시판(www.i-sh.co.kr)을 고정된 조건으로 부른다.
+// 사용자가 적은 값 가운데 밖으로 나가는 것은 장소 이름 두 개뿐이고 PlayMCP로만 간다.
+// 일정 등록은 이 서버가 하지 않는다. 사용자가 확인 문구를 보내면 본인 톡캘린더에 넣는 페이지(ziptalk-cal.vercel.app) 주소를 돌려주고,
+// 사용자가 그 페이지에서 카카오 계정으로 로그인하면 본인 PlayMCP 톡캘린더 도구로 고정 일정 하나를 넣는다.
 // 토큰 저장소(Upstash Redis)에는 토큰과 잠금만 둔다. 사용자 입력을 저장소나 로그에 남기지 않는다.
 // 길찾기 결과만 같은 장소 쌍에 한해 인스턴스 메모리에 10분(최대 200건) 둔다.
 // 밖의 서버가 실패해도 오류 대신 "조회 실패", "등록 실패" 문장을 돌려주어 Builder 흐름이 멈추지 않게 한다.
@@ -17,13 +20,25 @@ const CLIENT_ID = 'HElMUWdVoroTsrXxezeTSemg8gXzzCKWARb5MJux8gY'; // PlayMCP 연�
 const PROTOCOL = '2025-06-18';
 const KEY = 'playmcp:token';
 const CONFIRM = '일정 등록 확인';
-// 등록할 일정은 이 하나로 고정한다(공고문 6쪽의 청약 신청 기간). 호출하는 쪽이 제목이나 시각을 바꿀 수 없다.
-const EVENT = { title: '[집톡] LH 서울 26년 4차 청년 매입임대 청약 신청', startAt: '2026-12-14T10:00:00', endAt: '2026-12-16T16:00:00' };
+// 본인 톡캘린더에 넣는 페이지. 일정은 공고마다 하나로 고정되어 있고 페이지 주소의 n 값으로 고르기만 한다.
+const CAL_PAGE = 'https://ziptalk-cal.vercel.app/cal';
+const EVENTS = [
+  { id: 'LH-SEOUL-2026-4', label: 'LH 서울 26년 4차 청년 매입임대 청약 신청', span: '2026. 12. 14. 10:00부터 12. 16. 16:00까지', endAt: '2026-12-16T16:00:00' },
+  { id: 'LH-SEOUL-2026-4-DORM', label: 'LH 서울 26년 4차 기숙사형 청년주택 청약 신청', span: '2026. 12. 14. 10:00부터 12. 16. 16:00까지', endAt: '2026-12-16T16:00:00' },
+  { id: 'SH-MAGOK-2026-DOJEON', label: 'SH 마곡 이음스테이(도전숙) 이메일 신청 접수', span: '2026. 12. 18. 18:00까지', endAt: '2026-12-18T18:00:00' },
+];
 // 집톡이 점검하는 공고 두 건. panId는 LH청약플러스 공고 주소와 LH 공고 조회 API의 PAN_ID에 쓰이는 값이다.
 const NOTICE = { id: 'LH-SEOUL-2026-4', panId: '2015122300021160', name: '26년 4차 청년 매입임대주택', posted: '2026. 12. 3.' };
 const DORM = { id: 'LH-SEOUL-2026-4-DORM', panId: '2015122300021163', name: '26년 4차 기숙사형 청년주택', posted: '2026. 12. 3.' };
+// SH가 건설하고 강서구가 모집하는 일자리연계형 지원주택. 공고문(2026. 12. 7.)의 접수 기간과 건물 위치를 고정해 쓴다.
+// seq는 SH 인터넷청약 공고 게시판의 글 번호다. 살 곳이 한 건물이므로 주택군 추천 대신 이 건물에서 통근할 곳까지의 시간을 낸다.
+const DOJEON = {
+  id: 'SH-MAGOK-2026-DOJEON', seq: '314237', name: '마곡 이음스테이(도전숙)', posted: '2026. 12. 7.',
+  open: '2026-12-07T00:00:00', close: '2026-12-18T18:00:00', closeText: '2026. 12. 18. 18:00',
+  origin: '마곡 이음스테이', lat: 37.5672, lng: 126.8388, addr: '서울특별시 강서구 마곡동로8길 33(9호선 양천향교역 8번 출구 도보 5분)',
+};
 // 기숙사형 식별자가 청년 매입임대 식별자를 품고 있으므로 기숙사형부터 본다.
-const pickNotice = (s) => (typeof s !== 'string' ? null : s.includes(DORM.id) ? DORM : s.includes(NOTICE.id) ? NOTICE : null);
+const pickNotice = (s) => (typeof s !== 'string' ? null : s.includes(DOJEON.id) ? DOJEON : s.includes(DORM.id) ? DORM : s.includes(NOTICE.id) ? NOTICE : null);
 const LH_API = 'https://apis.data.go.kr/B552555/lhLeaseNoticeInfo1/lhLeaseNoticeInfo1';
 const LH_SITE = 'LH청약플러스(https://apply.lh.or.kr)';
 const LH_SOURCE = 'LH 분양임대공고문 조회 API';
@@ -33,6 +48,9 @@ const SH_API = 'https://api.odcloud.kr/api/15120390/v1/uddi:1149e344-5ffe-4da8-b
 const SH_YEAR = 2026;
 const SH_SOURCE = '서울주택도시개발공사 공급계획 2026. 9. 1. 기준, 공공데이터포털';
 const SH_SITE = '청년안심주택 누리집(https://soco.seoul.go.kr/youth/main/main.do)';
+// SH 인터넷청약의 주택임대 공고 게시판. 첫 쪽(최근 글 10건)만 읽는다.
+const SH_BOARD = 'https://www.i-sh.co.kr/app/lay2/program/S48T1581C563/www/brd/m_247';
+const SH_BOARD_SOURCE = 'SH 인터넷청약 공고 게시판';
 const LIST_SOURCE = '공급주택목록(2026. 12. 3. 공고 첨부)';
 const DORM_LIST_SOURCE = '기숙사형 청년주택 공급주택목록(2026. 12. 3. 공고 첨부)';
 const text = (description) => ({ type: 'string', description });
@@ -44,22 +62,22 @@ const TOOLS = [
   },
   {
     name: 'KakaotalkCal-CreateEvent',
-    description: `PlayMCP 톡캘린더의 일정 등록 도구를 불러 LH 서울 26년 4차 청년 매입임대 청약 신청 기간(${EVENT.startAt.slice(0, 16).replace('T', ' ')}부터 ${EVENT.endAt.slice(0, 16).replace('T', ' ')}까지)을 일정으로 등록한다. confirm에 확인 문구 "${CONFIRM}"이 들어 있고 "안 해", "취소", "말고" 같은 거절하는 말이 없을 때만 등록하고, 이미 등록되어 있으면 다시 등록하지 않는다. 결과를 한 문장으로 돌려준다.`,
-    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. "${CONFIRM}"이 들어 있고 거절하는 말이 없어야 등록한다`) }, required: ['confirm'] },
+    description: `집톡이 점검하는 공고 세 건의 접수 일정을 사용자 본인 톡캘린더에 넣는 페이지(${CAL_PAGE}) 주소를 공고마다 돌려준다. 이 도구는 일정을 직접 등록하지 않는다. 사용자가 그 페이지에서 카카오 계정으로 로그인하면 본인 PlayMCP 톡캘린더 도구로 고정된 일정 하나가 들어간다. confirm에 확인 문구 "${CONFIRM}"이 들어 있고 "안 해", "취소", "말고" 같은 거절하는 말이 없을 때만 주소를 돌려준다.`,
+    inputSchema: { type: 'object', properties: { confirm: text(`사용자가 보낸 글. "${CONFIRM}"이 들어 있고 거절하는 말이 없어야 주소를 돌려준다`) }, required: ['confirm'] },
   },
   {
     name: 'LH-GetNoticeStatus',
-    description: `공공데이터포털의 ${LH_SOURCE}를 불러 LH 서울 26년 4차 청년 매입임대 공고나 기숙사형 청년주택 공고의 지금 상태(공고중, 접수중, 접수마감), 게시일, 마감일, 정정공고 표시 여부를 한두 줄로 돌려준다. notice에 "${NOTICE.id}"나 "${DORM.id}"가 들어 있을 때만 조회한다.`,
-    inputSchema: { type: 'object', properties: { notice: text(`공고 식별자. "${NOTICE.id}"나 "${DORM.id}"가 들어 있어야 조회한다`) }, required: ['notice'] },
+    description: `LH 서울 26년 4차 청년 매입임대 공고나 기숙사형 청년주택 공고면 공공데이터포털의 ${LH_SOURCE}를 불러 지금 상태(공고중, 접수중, 접수마감), 게시일, 마감일, 정정공고 표시 여부를 한두 줄로 돌려준다. SH 마곡 이음스테이(도전숙) 공고면 공고문의 접수 기간과 지금 시각으로 상태를 정하고, ${SH_BOARD_SOURCE}에 정정 공고가 올라왔는지 본다. notice에 "${NOTICE.id}", "${DORM.id}", "${DOJEON.id}" 가운데 하나가 들어 있을 때만 조회한다.`,
+    inputSchema: { type: 'object', properties: { notice: text(`공고 식별자. "${NOTICE.id}", "${DORM.id}", "${DOJEON.id}" 가운데 하나가 들어 있어야 조회한다`) }, required: ['notice'] },
   },
   {
     name: 'LH-ListOpenNotices',
-    description: `공공데이터포털의 ${LH_SOURCE}를 불러 지금 공고 중이거나 접수 중인 LH 청년 관련 공고를 다섯 건까지 공고명, 지역, 상태, 마감일, 링크로 돌려주고, SH 청년안심주택 공급계획에서 올해 남은 공급 예정 단지를 덧붙인다. 조회 조건은 고정이다.`,
+    description: `공공데이터포털의 ${LH_SOURCE}를 불러 지금 공고 중이거나 접수 중인 LH 청년 관련 공고를 다섯 건까지 공고명, 지역, 상태, 마감일, 링크로 돌려주고, ${SH_BOARD_SOURCE}의 최근 청년 관련 모집 공고와 SH 청년안심주택 공급계획에서 올해 남은 공급 예정 단지를 덧붙인다. 조회 조건은 고정이다.`,
     inputSchema: { type: 'object', properties: { request: text('이 도구를 부르는 흐름의 글. 조회 조건으로 쓰지 않고 밖으로 보내지 않는다') }, required: ['request'] },
   },
   {
     name: 'LH-RecommendHousingByCommute',
-    description: `LH 서울 26년 4차 청년 매입임대 ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 가까운 곳의 대중교통 시간을 PlayMCP 카카오맵으로 조회해, 빠른 순으로 세 곳을 공급 호수, 전용면적, 월임대료, 경로 링크와 함께 돌려준다. destination의 첫 줄에 "${DORM.id}"를 적고 다음 줄에 장소를 적으면 ${DORM_LIST_SOURCE}의 주택군 ${DORM_HOUSING.length}곳에서 고른다. gender(또는 셋째 줄)에 "남성"이나 "여성"을 적으면 본인 성별에 맞는 주택군만 고른다. SH 청년안심주택 공급 예정 단지 가운데 가장 가까운 곳의 시간도 덧붙인다.`,
+    description: `LH 서울 26년 4차 청년 매입임대 ${LIST_SOURCE}의 주택군 ${HOUSING.length}곳 가운데 도착지와 가까운 곳의 대중교통 시간을 PlayMCP 카카오맵으로 조회해, 빠른 순으로 세 곳을 공급 호수, 전용면적, 월임대료, 경로 링크와 함께 돌려준다. destination의 첫 줄에 "${DORM.id}"를 적고 다음 줄에 장소를 적으면 ${DORM_LIST_SOURCE}의 주택군 ${DORM_HOUSING.length}곳에서 고른다. gender(또는 셋째 줄)에 "남성"이나 "여성"을 적으면 본인 성별에 맞는 주택군만 고른다. SH 청년안심주택 공급 예정 단지 가운데 가장 가까운 곳의 시간도 덧붙인다. 첫 줄이 "${DOJEON.id}"이면 주택군 추천 대신 ${DOJEON.name}에서 도착지까지의 대중교통 시간을 돌려준다.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -398,8 +416,6 @@ const LOCAL_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:[0-5][05]:00$/;
 // '안녕', '안에', '안내', '편안하게', '…가 아니라'는 거절로 보지 않는다.
 const CONFIRM_HAS = /일정\s*등록\s*확인/;
 const CONFIRM_NEG = /(?:^|[^가-힣]|확인|등록)안\s*(?:함|해|할|하|되|돼|될)|하지\s*마|취소|말고|^\s*아니|아니고/;
-const CAL_ERR = /^(?:[^\n]{0,40}(?:error:|오류|에러|실패|권한이 없|인증[^\n]{0,10}실패|조회할 수 없|호출[^\n]{0,10}실패))/i;
-const nextDay = (date) => new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
 
 function parseKstLocalTime(isoLocal) {
   if (typeof isoLocal !== 'string' || !LOCAL_TIME.test(isoLocal)) return NaN;
@@ -410,37 +426,18 @@ function parseKstLocalTime(isoLocal) {
   return ms;
 }
 
-// 사용자가 확인 문구를 보냈을 때만 톡캘린더에 일정을 등록한다. 같은 일정은 한 번만 등록한다. 어떤 경우에도 오류를 내지 않는다.
-export async function schedule(confirm, { title, startAt, endAt } = EVENT) {
-  if (typeof confirm !== 'string' || !CONFIRM_HAS.test(confirm) || CONFIRM_NEG.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 등록합니다.`;
-  const startMs = parseKstLocalTime(startAt);
-  const endMs = parseKstLocalTime(endAt);
-  if (typeof title !== 'string' || !title.trim() || title.length > 50 || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-    return '일정 등록 실패: 등록할 일정의 제목이나 시각이 올바르지 않습니다.';
-  }
-  const what = `${title}, ${startAt.slice(0, 16).replace('T', ' ')}부터 ${endAt.slice(0, 16).replace('T', ' ')}까지`;
-  if (endMs < Date.now()) return `일정 등록 안 함: 이미 끝난 일정입니다(${what}).`;
-  const where = '집톡에 연결된 카카오 계정의 톡캘린더';
-  const lockToken = randomUUID();
-  let locked = false;
-  try {
-    // 지우는 도구가 없으므로 같은 일정이 두 번 들어가지 않게 잠그고, 먼저 조회한다.
-    locked = (await store.cmd('SET', 'playmcp:calendar:lock', lockToken, 'NX', 'EX', '30')) === 'OK';
-    if (!locked) return '일정 등록 중입니다. 잠시 뒤에 다시 보내 주세요.';
-    const exists = async () => {
-      const found = await playmcp('KakaotalkCal-GetEvent', { from: startAt.slice(0, 10), to: nextDay(endAt.slice(0, 10)) });
-      if (CAL_ERR.test(found.trim())) throw new Error('calendar lookup failed'); // 조회가 실패하면 등록하지 않는다(중복 방지)
-      return found.includes(title);
-    };
-    if (await exists()) return `이미 등록되어 있습니다: ${what} (${where})`;
-    await playmcp(TOOLS[1].name, { title, time: { startAt, endAt } });
-    return (await exists()) ? `등록했습니다: ${what} (${where})` : '일정 등록 실패: 톡캘린더가 일정을 받지 않았습니다.';
-  } catch (e) {
-    logError('schedule', e);
-    return '일정 등록 실패: 톡캘린더 서버가 응답하지 않았습니다.';
-  } finally {
-    if (locked) await releaseLock('playmcp:calendar:lock', lockToken);
-  }
+// 사용자가 확인 문구를 보냈을 때만, 본인 톡캘린더에 접수 일정을 넣는 페이지 주소를 공고마다 돌려준다.
+// 엔드포인트를 부르는 사람이 누구인지 이 서버는 알 수 없으므로 일정을 직접 넣지 않는다. 사용자가 페이지에서 카카오 계정으로 로그인하면
+// 그 사람의 PlayMCP 톡캘린더 도구로 일정이 들어간다. 이미 끝난 일정은 빼고, 어떤 경우에도 오류를 내지 않는다.
+export async function schedule(confirm, now = Date.now()) {
+  if (typeof confirm !== 'string' || !CONFIRM_HAS.test(confirm) || CONFIRM_NEG.test(confirm)) return `일정 등록 안 함: "${CONFIRM}"이라고 보내야 내 톡캘린더에 넣는 주소를 알려 드립니다.`;
+  const open = EVENTS.filter((e) => parseKstLocalTime(e.endAt) > now);
+  if (!open.length) return '일정 등록 안 함: 집톡이 점검하는 공고의 접수 일정이 모두 끝났습니다.';
+  return [
+    '아래 주소를 열고 카카오 계정으로 로그인하면 본인 톡캘린더에 접수 일정이 들어갑니다. PlayMCP 도구함에 톡캘린더가 담겨 있어야 하고, 같은 일정이 이미 있으면 다시 넣지 않습니다.',
+    '',
+    ...open.map((e) => `- ${e.label}(${e.span}): ${CAL_PAGE}?n=${e.id}`),
+  ].join('\n');
 }
 
 const stamp = (ms) => new Date(ms + KST).toISOString().slice(0, 16).replace('T', ' ');
@@ -502,6 +499,7 @@ const dateNum = (s) => +(String(s ?? '').replace(/\D/g, '').slice(0, 8) || 0);
 export async function noticeStatus(notice, now = Date.now()) {
   const target = pickNotice(notice);
   if (!target) return '공고 조회 안 함: 집톡이 점검하는 공고가 아닙니다.';
+  if (target === DOJEON) return dojeonStatus(now);
   let got;
   try { got = await lhNotices(now); } catch { return '공고 조회 실패: LH 공고 조회 서버가 응답하지 않았습니다. 판정에는 영향이 없습니다.'; }
   // 정정공고는 "[정정공고][지역본부] 같은 이름"으로 따로 올라온다. 공고 ID가 같거나 공백 정규화 이름이 같은 줄을 모두 이 공고로 본다.
@@ -588,18 +586,90 @@ const shUpcoming = (got, now) => {
   return kst.getUTCFullYear() === SH_YEAR ? got.rows.filter((r) => r.month >= kst.getUTCMonth() + 1).sort((a, b) => a.month - b.month) : [];
 };
 
-// 공고 목록 뒤에 붙일 SH 공급 예정 단지를 만든다. 어떤 경우에도 오류를 내지 않는다.
-async function shLines(now) {
+// SH 인터넷청약 주택임대 공고 게시판의 첫 쪽(글 번호, 제목, 등록일)을 읽는다. 조회 조건은 고정이다.
+// ponytail: 메모리에 10분 두고, 조회가 실패하면 6시간 안의 지난 결과를 쓴다(인스턴스 하나 기준). 게시판 화면이 바뀌면 읽는 식을 고친다.
+const BOARD_TTL = 10 * 60000;
+const BOARD_STALE = 6 * 3600000;
+let boardCache = null;
+let boardInFlight = null;
+const stripTags = (h) => h.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
+export function parseShBoard(html) {
+  const rows = [];
+  for (const tr of String(html).match(/<tr[\s\S]*?<\/tr>/g) ?? []) {
+    const seq = tr.match(/getDetailView\('(\d+)'\)/)?.[1];
+    const date = tr.match(/\d{4}-\d{2}-\d{2}/)?.[0];
+    const cells = [...tr.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => stripTags(m[1]));
+    const title = cells[1]?.replace(/^NEW\s*/, '').trim();
+    if (seq && date && title) rows.push({ seq, title: title.slice(0, 120), date });
+  }
+  return rows;
+}
+async function shBoard(now) {
+  if (fresh(boardCache, now, BOARD_TTL)) return boardCache;
+  if (boardInFlight) return boardInFlight;
+  const p = (async () => {
+    try {
+      const res = await fetch(`${SH_BOARD}/list.do?multi_itm_seq=2`, { headers: { 'user-agent': 'Mozilla/5.0 (ziptalk notice check)' }, signal: AbortSignal.timeout(6000) });
+      if (!res.ok) throw new Error(`board ${res.status}`);
+      const rows = parseShBoard(await res.text());
+      if (!rows.length) throw new Error('board empty');
+      boardCache = { at: now, rows };
+      return boardCache;
+    } catch (e) {
+      logError('shBoard', e);
+      if (fresh(boardCache, now, BOARD_STALE)) return boardCache;
+      throw e;
+    }
+  })();
+  boardInFlight = p;
+  try {
+    return await p;
+  } finally {
+    if (boardInFlight === p) boardInFlight = null;
+  }
+}
+const boardLink = (seq) => `${SH_BOARD}/view.do?multi_itm_seq=2&seq=${seq}`;
+const dojeonState = (now) => (now < parseKstLocalTime(DOJEON.open) ? '접수 전' : now <= parseKstLocalTime(DOJEON.close) ? '접수중' : '접수마감');
+const isDojeonFix = (r) => r.seq !== DOJEON.seq && /도전숙|이음스테이/.test(r.title) && /정정|변경|연장|취소/.test(r.title);
+
+// 도전숙 공고의 상태 줄. 상태는 공고문의 접수 기간과 지금 시각으로 정하고, 게시판에 정정 공고가 있는지만 본다. 어떤 경우에도 오류를 내지 않는다.
+async function dojeonStatus(now) {
+  const head = `SH 공고 조회: ${dojeonState(now)}, 게시 ${DOJEON.posted}, 마감 ${DOJEON.closeText}`;
   let got;
-  try { got = await shPlan(now); } catch { return 'SH 청년안심주택 공급계획은 지금 조회하지 못했습니다.'; }
-  const rows = shUpcoming(got, now);
-  if (!rows.length) return '';
-  return [
-    `SH 청년안심주택 공급 예정 단지 ${rows.length}곳 (${SH_SOURCE}, ${stamp(got.at)} 조회)`,
-    ...rows.map((r) => `- ${r.month}월 | ${r.site} | ${r.units}호`),
-    '',
-    `모집공고는 ${SH_SITE}에서 확인해 주세요. 집톡은 SH 공고를 점검하지 않습니다.`,
-  ].join('\n');
+  try { got = await shBoard(now); } catch { return `${head}, 정정공고 확인 못 함 (공고문 일정 기준, ${SH_BOARD_SOURCE} 조회 실패. 판정에는 영향이 없습니다)`; }
+  const fix = got.rows.find(isDojeonFix);
+  const line = `${head}, 정정공고 표시 ${fix ? '있음' : '없음'} (공고문 일정 기준, ${SH_BOARD_SOURCE} ${stamp(got.at)} 조회)`;
+  return fix ? `${line}\n주의: '${fix.title}' 글이 올라와 있습니다. 규칙표 도전숙 v1은 ${DOJEON.posted} 공고 기준이므로 SH 인터넷청약에서 바뀐 내용을 확인하세요.` : line;
+}
+
+// 공고 목록 뒤에 붙일 SH 모집 공고와 공급 예정 단지를 만든다. 어떤 경우에도 오류를 내지 않는다.
+const YOUTH_RE = /청년|도전숙|이음스테이/;
+// ponytail: 게시판 제목에는 접수 기간이 없으므로, 공고문으로 접수가 끝난 것을 확인한 글은 번호로 뺀다(금천구 특화형 매입임대, 서류접수 2026. 12. 8. 마감).
+const SH_CLOSED = new Set(['314336']);
+const NOT_RECRUIT_RE = /당첨|발표|결과|계약|입주대상자|안내|서류제출/;
+async function shLines(now) {
+  const [board, plan] = await Promise.allSettled([shBoard(now), shPlan(now)]);
+  const out = [];
+  const recent = (r) => now - Date.parse(`${r.date}T00:00:00+09:00`) < 60 * 86400000;
+  const others = board.status === 'fulfilled'
+    ? board.value.rows.filter((r) => r.seq !== DOJEON.seq && !SH_CLOSED.has(r.seq) && YOUTH_RE.test(r.title) && /모집/.test(r.title) && !NOT_RECRUIT_RE.test(r.title) && recent(r)).slice(0, 4)
+    : [];
+  const dojeonOpen = dojeonState(now) !== '접수마감';
+  if (dojeonOpen || others.length) {
+    out.push(`SH 청년 관련 모집 공고 (${board.status === 'fulfilled' ? `${SH_BOARD_SOURCE}, ${stamp(board.value.at)} 조회` : `${SH_BOARD_SOURCE} 조회 실패, 집톡 점검 공고만 표시`})`);
+    if (dojeonOpen) out.push(`- ${DOJEON.name} 입주자 모집 공고 | 게시 ${DOJEON.posted} | ${dojeonState(now)}, 마감 ${DOJEON.closeText} | 집톡 점검 대상`, `  ${boardLink(DOJEON.seq)}`);
+    for (const r of others) out.push(`- ${r.title} | 게시 ${day(r.date)} | 접수 기간은 공고문에서 확인`, `  ${boardLink(r.seq)}`);
+    out.push('');
+  }
+  if (plan.status === 'fulfilled') {
+    const rows = shUpcoming(plan.value, now);
+    if (rows.length) out.push(`SH 청년안심주택 공급 예정 단지 ${rows.length}곳 (${SH_SOURCE}, ${stamp(plan.value.at)} 조회)`, ...rows.map((r) => `- ${r.month}월 | ${r.site} | ${r.units}호`), '');
+  } else {
+    out.push('SH 청년안심주택 공급계획은 지금 조회하지 못했습니다.', '');
+  }
+  if (!out.length) return '';
+  out.push(`SH 모집공고는 SH 인터넷청약(https://www.i-sh.co.kr)과 ${SH_SITE}에서 확인해 주세요. 집톡이 점검하는 SH 공고는 ${DOJEON.name} 한 건입니다.`);
+  return out.join('\n');
 }
 
 // LH 공고 목록과 SH 공급 예정 단지를 한 글로 묶는다.
@@ -671,6 +741,7 @@ export async function recommend(destination, now = Date.now(), gender = undefine
     }
     rawDest = rawLines.join(' ');
   }
+  if (pickedNotice === DOJEON) return dojeonCommute(rawDest, now);
   const dorm = pickedNotice === DORM;
   const LIST = dorm ? DORM_HOUSING : HOUSING;
   const resolvedGender = parseGender(gender) ?? lineGender;
@@ -777,6 +848,27 @@ export async function recommend(destination, now = Date.now(), gender = undefine
   return lines.join('\n\n');
 }
 
+// 도전숙은 살 곳이 한 건물이므로 그 건물에서 통근할 곳까지의 대중교통 시간을 낸다. 판정 답 뒤에 그대로 붙는다. 어떤 경우에도 오류를 내지 않는다.
+async function dojeonCommute(rawDest, now) {
+  if (blank(rawDest)) return `통근 시간 조회 안 함: 통근하거나 통학할 곳을 학교, 직장, 역 이름으로 적으면 ${DOJEON.name}에서 걸리는 대중교통 시간을 알려 드립니다.`;
+  const dest = cleanPlace(rawDest);
+  let raw;
+  try {
+    raw = await fetchTransit(DOJEON.origin, dest, now);
+  } catch (e) {
+    logError('dojeon.route', e);
+    return '통근 시간 조회 실패: 카카오맵 조회 서버가 응답하지 않았습니다. 위 판정에는 영향이 없습니다.';
+  }
+  const r = parseRoute(raw);
+  if (isDestNotFound(raw)) return `통근 시간 조회 실패: 카카오맵에서 '${dest}'의 위치를 찾지 못했습니다. 역이나 학교 이름으로 다시 적어 주세요.`;
+  if (!r.time) return `통근 시간 조회 실패: 카카오맵에서 ${DOJEON.name}에서 '${dest}'까지 가는 대중교통 경로를 찾지 못했습니다.`;
+  if (r.sp && km(r.sp, DOJEON) > 0.5) return '통근 시간 조회 실패: 카카오맵이 도전숙 위치를 다른 곳으로 찾았습니다. 위 판정에는 영향이 없습니다.';
+  return [
+    `통근 시간: ${DOJEON.name} → ${r.to ?? dest}: 대중교통 ${r.time}${r.distance ? `, ${r.distance}` : ''} (카카오맵, ${stamp(now)} 조회, 조회 시각에 따라 달라짐)`,
+    `${DOJEON.addr}${r.link ? ` | 경로 보기: ${shorten(r.link)}` : ''}`,
+  ].join('\n\n');
+}
+
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 async function handle(request) {
@@ -790,7 +882,7 @@ async function handle(request) {
   const fail = (code, message) => json(200, { jsonrpc: '2.0', id: rpc.id, error: { code, message } });
   switch (rpc.method) {
     case 'initialize':
-      return ok({ protocolVersion: rpc.params?.protocolVersion ?? PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'ziptalk-tools', version: '1.3.0' } });
+      return ok({ protocolVersion: rpc.params?.protocolVersion ?? PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'ziptalk-tools', version: '1.4.0' } });
     case 'ping':
       return ok({});
     case 'tools/list':
